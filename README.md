@@ -10,7 +10,7 @@
 [![ci](https://github.com/khmilevoi/rpi-deploy/actions/workflows/ci.yml/badge.svg)](https://github.com/khmilevoi/rpi-deploy/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[rpi.iiskelo.com](https://rpi.iiskelo.com) · [Releases](https://github.com/khmilevoi/rpi-deploy/releases) · [Claude Code plugin](#claude-code-plugin) · [Quick Start](#quick-start) · [Commands](#commands) · [`rpi.toml`](#project-configuration-rpitoml)
+[rpi.iiskelo.com](https://rpi.iiskelo.com) · [Releases](https://github.com/khmilevoi/rpi-deploy/releases) · [Quick Start](#quick-start) · [Commands](#commands) · [`rpi.toml`](#project-configuration-rpitoml) · [Claude Code plugin](#claude-code-plugin)
 
 </div>
 
@@ -35,23 +35,55 @@
 ▸ deployed ✓ myboard  →  https://myboard.example.com · 2 services (58.4s)
 ```
 
-## Claude Code Plugin
+## Quick Start
 
-This repository doubles as a [Claude Code](https://claude.com/claude-code) plugin marketplace, so the agent you already deploy with can learn `rpi` instead of guessing at its flags and config keys:
+Install the same `rpi` command on your computer and the Raspberry Pi. What you run next determines whether it acts as the client or the agent.
+
+### 1. Install `rpi`
+
+The recommended method is npm (Node.js 18 or newer):
 
 ```bash
-claude plugin marketplace add khmilevoi/rpi-deploy
-claude plugin install rpi@rpi
+npm install -g rpi-deploy          # developer machine
+sudo npm install -g rpi-deploy     # Raspberry Pi, for a system-wide npm
 ```
 
-The `rpi` plugin ships two skills:
+This downloads a checksum-verified binary on Windows x64, Linux x64, and Linux arm64. Other supported platforms or architectures fall back to building from source.
 
-| Skill | Covers |
-| --- | --- |
-| `rpi-cli` | deploys, secrets and secret groups, environment overlays, logs and stats, agent setup, `rpi upgrade`, CLI-to-agent troubleshooting |
-| `rpi-toml` | schema 1 fields, `[project]`/`[source]`/`[build]`/`[ingress]`/`[healthcheck]`/`[secrets]`, Compose service and port mapping, `rpi.<env>.toml` overlays, configuration variables and the `RPI_*` runtime set |
+No Node.js? On Linux x64 or arm64, install the standalone binary instead:
 
-Pull later versions with `claude plugin update rpi@rpi`. The plugin source lives in [`plugins/rpi/`](plugins/rpi) — for OpenAI Codex, install the same two skills from a checkout with `sh plugins/rpi/scripts/install-skills.sh codex` (`plugins\rpi\scripts\install-skills.ps1 -Target codex` on Windows).
+```bash
+curl -fsSL https://raw.githubusercontent.com/khmilevoi/rpi-deploy/master/scripts/install.sh | sh
+```
+
+Both methods install the same `rpi` command. See [Installation and updates](#installation-and-updates) for platform details, version pinning, and `nvm` setups.
+
+### 2. Prepare the Raspberry Pi
+
+The agent needs Docker and SSH access. On the Pi:
+
+```bash
+curl -fsSL https://get.docker.com | sh
+sudo rpi agent setup             # creates the user, directories, and systemd unit
+```
+
+### 3. Connect your computer
+
+```bash
+rpi setup                        # wizard: SSH profile for your Pi
+```
+
+### 4. Deploy a project
+
+From the project directory containing your Docker Compose file:
+
+```bash
+rpi init                         # wizard: generates rpi.toml
+rpi secrets push                 # only if the project needs secrets
+rpi deploy
+```
+
+That's it — `rpi ls` shows the project, its host port, and its public hostname if one is configured.
 
 ## Highlights
 
@@ -70,36 +102,6 @@ Pull later versions with `claude plugin update rpi@rpi`. The plugin source lives
 - **Client-triggered updates** — `rpi upgrade` brings the board's agent up to your CLI's version over the existing SSH + sudo path (download → SHA-256 verify → atomic swap → restart), no manual SSH session required.
 - **Environment overlays** — `rpi deploy --env <name>` deploys a project's shared `test` environment or an ephemeral per-branch preview from an `rpi.<env>.toml` overlay next to the base `rpi.toml`, with its own hostname, an optional TTL that self-destructs it, and a one-time `on_create` hook; `rpi env ls/destroy/reset-data` manage the deployed set.
 - **Configuration variables** — any string in `rpi.toml` can reference `${YOUR_VAR}` from `--vars`, or a resolver input like `${git.branch}`/`${env.slug}`; every container also gets the `RPI_*` runtime set (project, environment, branch, hostname, host port, commit sha) without configuring anything.
-
-## Quick Start
-
-**1. On the Raspberry Pi** (Docker and Node.js ≥ 18 are the prerequisites):
-
-```bash
-curl -fsSL https://get.docker.com | sh
-sudo apt-get install -y nodejs npm
-
-sudo npm install -g rpi-deploy   # prebuilt arm64 binary — seconds, not minutes
-sudo rpi agent setup             # user, dirs, systemd unit; idempotent
-rpi doctor                       # verify the installation
-```
-
-**2. On the developer machine:**
-
-```bash
-npm install -g rpi-deploy
-rpi setup                        # wizard: SSH profile for your Pi
-```
-
-**3. In the project you want to deploy:**
-
-```bash
-rpi init                         # wizard: generates rpi.toml
-rpi secrets push                 # only if the project needs secrets
-rpi deploy
-```
-
-That's it — `rpi ls` shows the project, its host port, and its public hostname if one is configured.
 
 ## Commands
 
@@ -152,16 +154,20 @@ developer machine / CI                      Raspberry Pi
 - Deployments queue latest-wins: at most one deploy waits per project, and a newer submit supersedes the waiting one. The deploy already in progress runs to completion unless `rpi deploy --cancel` aborts it.
 - Each deployable project carries an `rpi.toml` at its root. Run `rpi deploy` from the root of *that* project — not from this repository.
 
-## Installation
+<a id="installation"></a>
 
-Client and agent ship in the same npm package; the role comes from what you run after installing. On install the package downloads a prebuilt binary from the matching GitHub Release (Windows x64, Linux x64, Linux aarch64) and verifies its SHA-256 checksum. On other platforms, or when the download fails, it builds the bundled Rust sources (`cargo build --release --locked`; rustup is installed automatically if needed). Set `RPI_DEPLOY_BUILD_FROM_SOURCE=1` to force the source build. Installing with `--ignore-scripts` leaves the CLI unusable — as does npm's `allow-scripts` gate on recent versions, see [Troubleshooting](#troubleshooting).
+## Installation and updates
 
-Update on both roles:
+The client and agent ship in the same npm package. npm downloads a prebuilt binary from the matching GitHub Release (Windows x64, Linux x64, Linux arm64) and verifies its SHA-256 checksum. On other supported platforms or architectures, or when the download fails, it builds the bundled Rust sources (`cargo build --release --locked`; rustup is installed automatically if needed). Set `RPI_DEPLOY_BUILD_FROM_SOURCE=1` to force the source build. Installing with `--ignore-scripts` leaves the CLI unusable — as does npm's `allow-scripts` gate on recent versions; see [Troubleshooting](#troubleshooting).
+
+Update the CLI on your computer, then update the Pi's agent over SSH:
 
 ```bash
-npm install -g rpi-deploy@latest  # with sudo on the Pi, unless npm is nvm-managed
-sudo rpi agent setup              # Pi only: swaps the binary and restarts the agent
+npm install -g rpi-deploy@latest
+rpi upgrade
 ```
+
+If you installed the standalone binary, repeat the [installation without npm](#installing-without-npm) instead of the npm command, then run `rpi upgrade` as above.
 
 > [!NOTE]
 > If Node.js comes from `nvm` (or another per-user version manager), `sudo npm`/`sudo rpi` won't be found — `sudo` resets `PATH`. Install without `sudo` and forward `PATH` for the one command that needs root:
@@ -181,7 +187,7 @@ Upgrading from v0.5? The command was renamed `pi` → `rpi` and the project conf
 curl -fsSL https://raw.githubusercontent.com/khmilevoi/rpi-deploy/master/scripts/install.sh | sh
 ```
 
-Downloads and verifies the prebuilt binary and installs it to
+On Linux x64 and arm64, this downloads and verifies the prebuilt binary and installs it to
 `/usr/local/bin` (override with `RPI_INSTALL_DIR`); `RPI_VERSION` pins a
 version (default: latest). It does not run setup — follow with
 `sudo rpi agent setup` on a Pi, or `rpi setup` on a dev machine.
@@ -751,7 +757,25 @@ A fixed host `ports:` mapping in the Compose file conflicts with the agent's all
 
 ### CLI and agent versions differ
 
-The CLI warns when its version differs from the agent's. Update both sides to the same release: `npm install -g rpi-deploy@latest` on both, plus `sudo rpi agent setup` on the Pi.
+The CLI warns when its version differs from the agent's. Update your local CLI, then run `rpi upgrade`; see [Installation and updates](#installation-and-updates).
+
+## Claude Code Plugin
+
+This repository doubles as a [Claude Code](https://claude.com/claude-code) plugin marketplace, so the agent you already deploy with can learn `rpi` instead of guessing at its flags and config keys:
+
+```bash
+claude plugin marketplace add khmilevoi/rpi-deploy
+claude plugin install rpi@rpi
+```
+
+The `rpi` plugin ships two skills:
+
+| Skill | Covers |
+| --- | --- |
+| `rpi-cli` | deploys, secrets and secret groups, environment overlays, logs and stats, agent setup, `rpi upgrade`, CLI-to-agent troubleshooting |
+| `rpi-toml` | schema 1 fields, `[project]`/`[source]`/`[build]`/`[ingress]`/`[healthcheck]`/`[secrets]`, Compose service and port mapping, `rpi.<env>.toml` overlays, configuration variables and the `RPI_*` runtime set |
+
+Pull later versions with `claude plugin update rpi@rpi`. The plugin source lives in [`plugins/rpi/`](plugins/rpi) — for OpenAI Codex, install the same two skills from a checkout with `sh plugins/rpi/scripts/install-skills.sh codex` (`plugins\rpi\scripts\install-skills.ps1 -Target codex` on Windows).
 
 ## Documentation
 
