@@ -212,7 +212,8 @@ impl Ingress for CloudflaredIngress {
         log: Arc<dyn LogSink>,
     ) -> Result<SyncReport, DomainError> {
         let _guard = self.lock.lock().await;
-        self.apply(&plan.hostnames, &plan.dropped, plan.host_port, &log)
+        let foreign = self
+            .apply(&plan.hostnames, &plan.dropped, plan.host_port, &log)
             .await?;
         let mut report = SyncReport {
             outcome: IngressOutcome::Applied,
@@ -222,6 +223,10 @@ impl Ingress for CloudflaredIngress {
         // The new version is live and a dropped name already answers 404, so
         // a failed DNS cleanup is a warning; the claim stays for a retry.
         for claim in &plan.dropped {
+            if foreign.contains(&claim.hostname) {
+                report.released.push(claim.hostname.clone());
+                continue;
+            }
             match self.delete_dns(&claim.hostname, &log).await {
                 Ok(()) => report.released.push(claim.hostname.clone()),
                 Err(err) => report.warnings.push(format!(
@@ -240,8 +245,8 @@ impl Ingress for CloudflaredIngress {
         log: Arc<dyn LogSink>,
     ) -> Result<(), DomainError> {
         let _guard = self.lock.lock().await;
-        self.apply(&[], claims, host_port, &log).await?;
-        for claim in claims {
+        let foreign = self.apply(&[], claims, host_port, &log).await?;
+        for claim in claims.iter().filter(|c| !foreign.contains(&c.hostname)) {
             self.delete_dns(&claim.hostname, &log).await?;
         }
         Ok(())
@@ -274,30 +279,39 @@ impl CloudflaredIngress {
 
     /// Rewrites `config.yml` for all names at once, ensures DNS for the new
     /// ones and restarts cloudflared at most once. DNS records of `dropped`
-    /// names are left to the caller. The caller holds `lock`.
+    /// names are left to the caller, except those of the returned names: this
+    /// key never routed them and a rule sends them to somebody else's service,
+    /// whose DNS record normally points at this very tunnel. The caller holds
+    /// `lock`.
     async fn apply(
         &self,
         hostnames: &[HostnameClaim],
         dropped: &[HostnameClaim],
         host_port: u16,
         log: &Arc<dyn LogSink>,
-    ) -> Result<(), DomainError> {
+    ) -> Result<Vec<String>, DomainError> {
         if hostnames.is_empty()
             && !tokio::fs::try_exists(&self.config_path)
                 .await
                 .unwrap_or(true)
         {
             log.line("ingress: no config.yml found; no rules to remove");
-            return Ok(());
+            return Ok(Vec::new());
         }
         let (text, mut doc) = self.read_config().await?;
         let service = service_url(host_port);
         let mut edited = false;
+        let mut foreign = Vec::new();
 
         for claim in dropped {
-            let ours =
-                claim.routed || routed_service(&doc, &claim.hostname).is_some_and(|s| s == service);
-            if ours && remove_ingress_rule(&mut doc, &claim.hostname).map_err(ingress_err)? {
+            let to_other = routed_service(&doc, &claim.hostname).is_some_and(|s| s != service);
+            if to_other && !claim.routed {
+                log.line(&format!(
+                    "ingress: {} is routed by a rule rpi does not own; rule and DNS left in place",
+                    claim.hostname
+                ));
+                foreign.push(claim.hostname.clone());
+            } else if remove_ingress_rule(&mut doc, &claim.hostname).map_err(ingress_err)? {
                 log.line(&format!("ingress: removing route for {}", claim.hostname));
                 edited = true;
             }
@@ -322,7 +336,7 @@ impl CloudflaredIngress {
         }
         if !edited && pending.is_empty() {
             log.line("ingress: no route changes; cloudflared untouched");
-            return Ok(());
+            return Ok(foreign);
         }
         if edited {
             let updated = serde_yaml::to_string(&doc).map_err(ingress_err)?;
@@ -340,7 +354,7 @@ impl CloudflaredIngress {
             }
             return Err(err);
         }
-        Ok(())
+        Ok(foreign)
     }
 
     async fn route_dns_and_restart(
@@ -852,7 +866,7 @@ mod tests {
         let mut cf = MockCloudflareApi::new();
         cf.expect_delete_tunnel_cname()
             .times(3)
-            .returning(|_, name, _| Ok(name != "foreign.example.com"));
+            .returning(|_, name, _| Ok(name != "elsewhere.example.com"));
         let text = BASE.replace(
             "  - service: http_status:404\n",
             "  - hostname: foreign.example.com\n    service: http://127.0.0.1:1234\n  - service: http_status:404\n",
@@ -864,6 +878,7 @@ mod tests {
                 &[
                     claim("old.example.com", true),
                     claim("missing.example.com", true),
+                    claim("elsewhere.example.com", true),
                     claim("foreign.example.com", false),
                 ],
                 8001,
@@ -882,7 +897,28 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .any(|l| l.contains("foreign.example.com") && l.contains("left in place")));
+            .any(|l| l.contains("elsewhere.example.com") && l.contains("left in place")));
+    }
+
+    /// A deploy rejected because of a hand-written rule leaves an unrouted
+    /// claim behind. Letting go of it must not take that service offline.
+    #[tokio::test]
+    async fn letting_go_of_a_never_routed_name_spares_the_foreign_service() {
+        // the cf mock has no expectations set, so deleting DNS would panic
+        let f = Fixture::new(BASE, MockCloudflareApi::new());
+        let claims = [claim("old.example.com", false)];
+        let report = f
+            .ingress
+            .sync(plan(&[], &claims, 9000), CollectSink::new())
+            .await
+            .unwrap();
+        assert_eq!(report.released, ["old.example.com"]);
+        f.ingress
+            .remove(&claims, 9000, CollectSink::new())
+            .await
+            .unwrap();
+        assert_eq!(f.config(), BASE);
+        assert_eq!(f.restarts(), 0);
     }
 
     #[tokio::test]

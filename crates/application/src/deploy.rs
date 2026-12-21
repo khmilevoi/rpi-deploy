@@ -46,6 +46,9 @@ impl Drop for FinishGuard {
     }
 }
 
+/// Held by a deploy's route task while it runs.
+type RouteGate = Arc<tokio::sync::Mutex<()>>;
+
 /// Deploy use-case (§7, §8.2). Per-project serialization is owned by DeployScheduler.
 pub struct DeployProject {
     source: Arc<dyn Source>,
@@ -181,10 +184,15 @@ impl DeployProject {
             log_tail: String::new(),
         };
 
+        let route_gate = RouteGate::default();
         let result = tokio::select! {
             _ = cancel.cancelled() => Err(DomainError::Canceled),
-            r = self.run_stages(&config, &git_ref, log.clone(), &masker) => r,
+            r = self.run_stages(&config, &git_ref, log.clone(), &masker, &route_gate) => r,
         };
+        // A cancelled deploy may leave its route task running. Returning now
+        // would free the project's queue slot, and the next deploy could
+        // re-declare a name this task is about to release.
+        let _ = route_gate.lock().await;
         let finished_at = self.clock.now_unix();
 
         match result {
@@ -247,6 +255,7 @@ impl DeployProject {
         git_ref: &DeployRef,
         log: Arc<dyn LogSink>,
         masker: &MaskingSink,
+        route_gate: &RouteGate,
     ) -> Result<String, DomainError> {
         let timeouts = self.timeouts.with_overrides(&config.timeouts);
 
@@ -435,7 +444,10 @@ impl DeployProject {
                 dropped,
                 host_port: project.host_port,
             };
-            match self.route(&config.name, plan, log.clone()).await {
+            match self
+                .route(&config.name, plan, log.clone(), route_gate)
+                .await
+            {
                 Ok(report) => {
                     if report.outcome == IngressOutcome::Applied {
                         log.stage(&StageEvent::ok("route", t0.elapsed()));
@@ -525,17 +537,20 @@ impl DeployProject {
     /// Applies the plan and records the result in the registry. Runs as its
     /// own task so that cancelling the deploy cannot stop it between editing
     /// cloudflared's config and restarting it, or before the claims are
-    /// settled.
+    /// settled. The task holds `gate` until it is done.
     async fn route(
         &self,
         key: &str,
         plan: RoutePlan,
         log: Arc<dyn LogSink>,
+        gate: &RouteGate,
     ) -> Result<SyncReport, DomainError> {
+        let running = Arc::clone(gate).lock_owned().await;
         let ingress = Arc::clone(&self.ingress);
         let projects = Arc::clone(&self.projects);
         let key = key.to_string();
         tokio::spawn(async move {
+            let _running = running;
             let hostnames: Vec<String> =
                 plan.hostnames.iter().map(|c| c.hostname.clone()).collect();
             let report = ingress.sync(plan, log).await?;
@@ -1648,7 +1663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_during_the_route_stage_does_not_cut_it_short() {
+    async fn a_deploy_cancelled_while_routing_ends_only_after_the_route_is_settled() {
         let mut m = mocks();
         let (projects, settled) = projects_with_claims(vec![claim("rateme.isskelo.com", false)]);
         passing_pipeline(&mut m);
@@ -1682,19 +1697,18 @@ mod tests {
             CollectSink::new(),
             cancel.clone(),
         );
-        let (result, ()) = tokio::join!(execute, async {
-            entered.notified().await;
-            cancel.cancel();
-        });
-        assert!(matches!(result, Err(DomainError::Canceled)));
-        assert!(settled.lock().unwrap().is_empty(), "still in flight");
-        proceed.notify_one();
-        for _ in 0..200 {
-            if !settled.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tokio::pin!(execute);
+        tokio::select! {
+            _ = &mut execute => panic!("finished before the route stage"),
+            _ = entered.notified() => {}
         }
+        cancel.cancel();
+        // The queue slot is held for as long as this future is pending.
+        let early = tokio::time::timeout(std::time::Duration::from_millis(50), &mut execute).await;
+        assert!(early.is_err(), "returned while the route was in flight");
+        assert!(settled.lock().unwrap().is_empty());
+        proceed.notify_one();
+        assert!(matches!(execute.await, Err(DomainError::Canceled)));
         assert_eq!(
             *settled.lock().unwrap(),
             [(vec!["rateme.isskelo.com".to_string()], vec![])]

@@ -136,7 +136,8 @@ flowchart LR
    (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`) that the restart command
    supplies itself whenever they aren't already present. Edits by deploys of
    different projects take turns, and a route stage that has started runs to
-   completion even if the deploy is cancelled meanwhile. **Dropped names** are
+   completion even if the deploy is cancelled meanwhile; the project's next
+   deploy waits for it. **Dropped names** are
    the claims that are no longer declared. Because claims outlive a failed
    deploy, a name dropped in a deploy that broke during the build is still
    cleaned up by the next one. Their DNS records are deleted last; if that
@@ -155,7 +156,9 @@ flowchart LR
    untouched and `cloudflared` is not restarted. Either way, the DNS records
    are deleted next, each only if it points at this tunnel — an
    already-absent record is not an error, and somebody else's record is left
-   in place with a log line. If Cloudflare isn't configured (the disabled
+   in place with a log line. A name this key never routed, which a
+   hand-written rule sends elsewhere, keeps both its rule and its record. If
+   Cloudflare isn't configured (the disabled
    ingress backend), nothing is touched and the CLI's note tells the operator
    to delete the records manually instead. If the restart fails, `config.yml`
    is rolled back the same way a failed route change is (step 6), and the
