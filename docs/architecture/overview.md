@@ -88,9 +88,9 @@ flowchart LR
    builds and starts the project's Docker Compose stack and clones or
    fetches the project's repository from GitHub as part of that pipeline
    (the pipeline itself is covered in `flows/deploy.md`, not here).
-7. **Publishing a service (optional).** When a project declares a public
-   hostname, the agent edits the local `cloudflared` config file to add or
-   update a routing rule, asks the Cloudflare API to point that hostname's
+7. **Publishing a service (optional).** When a project declares public
+   hostnames, the agent edits the local `cloudflared` config file to add or
+   update their routing rules, asks the Cloudflare API to point each name's
    DNS record at the tunnel, and restarts the local `cloudflared` unit —
    but only when the config actually changed, so unrelated deploys leave
    already-routed projects untouched. Creating or adopting the Cloudflare

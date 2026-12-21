@@ -42,7 +42,7 @@ pub fn rpi_vars(project: &Project, commit_sha: Option<&str>) -> BTreeMap<String,
     if let Some(branch) = present(&config.branch) {
         put("RPI_BRANCH_NAME", branch);
     }
-    if let Some(hostname) = config.hostname.as_deref().and_then(present) {
+    if let Some(hostname) = config.primary_hostname().and_then(present) {
         put("RPI_HOSTNAME", hostname);
     }
     put("RPI_HOST_PORT", project.host_port.to_string());
@@ -71,7 +71,7 @@ mod tests {
                 compose_path: "docker-compose.yml".into(),
                 service: "web".into(),
                 container_port: 3000,
-                hostname: Some("app.example.com".into()),
+                hostnames: vec!["app.example.com".into(), "extra.example.com".into()],
                 expose: ExposeMode::default(),
                 healthcheck: HealthcheckConfig::default(),
                 timeouts: StageTimeoutOverrides::default(),
@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn absent_values_are_omitted_rather_than_empty() {
         let mut p = project("myapp");
-        p.config.hostname = None;
+        p.config.hostnames = Vec::new();
         let vars = rpi_vars(&p, None);
         for absent in ["RPI_HOSTNAME", "RPI_COMMIT_SHA", "RPI_ENV", "RPI_ENV_SLUG"] {
             assert!(
@@ -141,7 +141,7 @@ mod tests {
         // every ${RPI_BRANCH_NAME:-fallback} inside a container.
         let mut p = project("myapp");
         p.config.branch = String::new();
-        p.config.hostname = Some(String::new());
+        p.config.hostnames = vec![String::new()];
         p.last_commit_sha = Some(String::new());
         p.config.environment = Some(EnvironmentMeta {
             env: "branch".into(),

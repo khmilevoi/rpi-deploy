@@ -75,6 +75,16 @@ EOF
 (cd "$hijack_dir" && expect_fail hostname-hijack.log rpi config show --env prod)
 assert_log hostname-hijack.log "equals the base hostname 'app.example.invalid'"
 
+# The same for a list: sharing one secondary name is as much a hijack.
+sed -i 's/^hostname = .*/hostname = ["app.example.invalid", "extra.example.invalid"]/' \
+  "$hijack_dir/rpi.toml"
+cat >"$hijack_dir/rpi.prod.toml" <<'EOF'
+[ingress]
+hostname = ["prod.example.invalid", "extra.example.invalid"]
+EOF
+(cd "$hijack_dir" && expect_fail hostname-list-hijack.log rpi config show --env prod)
+assert_log hostname-list-hijack.log "equals the base hostname 'extra.example.invalid'"
+
 # '--' in a base project name is reserved for derived environment keys.
 dd_dir=$(mktemp -d)
 sed 's/^name = .*/name = "bad--name"/' rpi.toml >"$dd_dir/rpi.toml"

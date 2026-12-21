@@ -186,7 +186,8 @@ sequenceDiagram
    enabled, or whether the agent's data dir (`/var/lib/rpi` by default) — which
    holds every project's secret files, deliberately readable beyond the agent's
    own account by default, see `flows/secrets.md` — is still owned by the agent
-   and no wider than `0750`) and report each one as pass or fail with a
+   and no wider than `0750`, or whether every declared public hostname is routed
+   and every dropped one cleaned up, see `flows/ingress.md`) and report each one as pass or fail with a
    plain-English detail and, on failure, a suggested fix. The CLI adds the
    version comparison itself as one more row alongside that same
    successful-version-check step, pointing at whichever side is behind if the

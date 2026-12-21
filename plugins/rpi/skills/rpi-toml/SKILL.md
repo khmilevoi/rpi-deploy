@@ -73,7 +73,7 @@ port = 3000
 | `build.compose` | no | `"docker-compose.yml"` | Compose file inside the project repo. |
 | `ingress.service` | yes | none | Compose service managed by rpi. |
 | `ingress.port` | yes | none | Container port, not host port. |
-| `ingress.hostname` | no | none | Public hostname for Cloudflare/manual ingress. |
+| `ingress.hostname` | no | none | Public hostname for Cloudflare/manual ingress: a string, or a list such as `["app.example.com", "app-admin.example.com"]`. All names route to the same `service`/`port`; the first is the primary one (`RPI_HOSTNAME`, deploy summary, and — only when several are declared — the HTTP healthcheck's `Host` header). Names dropped from the list lose their route and DNS record on the next deploy. No wildcards, no duplicates; case-insensitive. A list requires a CLI and an agent `>= 0.28.0` (`multi-hostname` capability); an older CLI fails to parse it. |
 | `healthcheck.path` | no | none | HTTP path; omitted means TCP probe. |
 | `healthcheck.expect` | no | none | `"2xx"`, `"3xx"`, or exact 3-digit code. |
 | `healthcheck.timeout` | no | `"60s"` | Duration string or bare seconds. |
@@ -269,8 +269,9 @@ Rules:
   `--` in a project name is reserved for this; a base `rpi.toml` whose
   `project.name` contains `--` is rejected agent-side.
 - If the base `rpi.toml` sets `[ingress].hostname`, the overlay must
-  override it to a different value or clear it with `hostname = ""` —
-  inheriting or repeating the base hostname is rejected (CLI resolve-time
+  override it with different names or clear it with `hostname = ""` (or `[]`).
+  A list replaces the base value wholesale, so restate every name the
+  environment needs. Inheriting or repeating any base name is rejected (CLI resolve-time
   error, and a 409 from the agent as a second line of defense), since it
   would otherwise hijack the production route on the environment's first
   successful deploy.
@@ -287,7 +288,12 @@ deploy-time guard, `on_create`, and `rpi env`/TTL-reaper flow.
 1. Identify the Compose service name and container port first.
 2. Set `project.name` to a stable, unique deployment name; changing it creates a different deployed project state.
 3. Set `source.repo` to a URL the Raspberry Pi can fetch, not just the developer machine.
-4. Use `ingress.hostname` only when the service needs public HTTP routing.
+4. Use `ingress.hostname` only when the service needs public HTTP routing. A
+   name can belong to only one project or environment. A deploy fails before
+   building if another one holds it, if DNS already has a record that does not
+   point at the agent's tunnel, or if a hand-written `config.yml` rule sends it
+   elsewhere (delete that rule first). Keep names one level below the zone:
+   free Cloudflare Universal SSL covers no deeper.
 5. Add `[secrets]` when the service needs an env file and/or secret files (certs, keys) delivered from the developer machine.
 6. Add `[healthcheck]` when the service has an HTTP readiness endpoint; otherwise rely on the TCP probe.
 7. Add `[timeouts]` only for project-specific overrides; prefer agent defaults for normal projects.

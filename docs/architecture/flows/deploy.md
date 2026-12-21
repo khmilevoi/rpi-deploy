@@ -30,6 +30,9 @@ sequenceDiagram
         Q->>P: run once the active deploy finishes
     end
     CLI->>API: open log stream (SSE)
+    opt a declared hostname was never routed before
+        P->>CF: check that nobody else uses it (fails the deploy here)
+    end
     P->>P: fetch — clone or update checkout, inject secrets
     P->>D: list the stack's services
     D-->>P: service names (or a config error, which fails the deploy here)
@@ -39,8 +42,8 @@ sequenceDiagram
     P->>D: start containers
     D-->>P: containers up (or start error)
     P->>P: health — probe (docker healthcheck, HTTP, or TCP) until ok or timeout
-    opt hostname configured in rpi.toml
-        P->>CF: route — publish hostname to the stable host port
+    opt hostnames configured in rpi.toml, or dropped ones to clean up
+        P->>CF: route — publish every hostname to the stable host port
         CF-->>P: applied / skipped / error
     end
     opt environment deploy, on_create declared and not yet run
@@ -168,15 +171,19 @@ stateDiagram-v2
    on the LAN, logs a best-effort reachable `http://<lan-ip>:<port>` line
    (with a warning if the detected address turns out to be public rather
    than a private LAN address).
-10. **Route** — only runs when `rpi.toml` declares a hostname. Publishes (or
-    updates) the Cloudflare route pointing at the project's stable host
-    port.
+10. **Route** — only runs when `rpi.toml` declares hostnames, or the project
+    still holds ones it no longer declares. Publishes (or updates) the
+    Cloudflare routes of all declared names, pointing at the project's stable
+    host port, and removes those of the dropped ones; see `flows/ingress.md`.
+    Names never routed before were already checked for conflicts right after
+    the project was registered, before the fetch.
     - *Failure branches*: if ingress is disabled on the agent, the stage is
       marked **skipped**, not failed — the deploy still succeeds, and the
       CLI prints a warning telling the operator how to enable ingress. If
       the route call itself errors, the deploy **fails** here; the
       application stack is already up and healthy at this point, just not
-      reachable at its public hostname.
+      reachable at its public hostnames. A dropped name whose DNS record could
+      not be deleted is only a warning, retried by the next deploy.
 11. **On_create** — runs only for an environment deploy (`rpi deploy --env`)
     whose overlay declared `[environment].on_create` and whose registry row
     hasn't run it yet. Right after health (and the optional route above),
@@ -191,7 +198,7 @@ stateDiagram-v2
     "skipped" — it never fails the deploy.
 13. The agent records the final status (success, failed, or canceled) and
     closes the stream. The CLI prints a final stamp (success / superseded /
-    failed) with elapsed time, service count, and hostname if any, and
+    failed) with elapsed time, service count, and primary hostname if any, and
     re-prints any warnings (like the ingress-disabled one) next to it so
     they can't scroll away unseen. A failed deploy makes the CLI exit
     non-zero.
@@ -249,7 +256,7 @@ stateDiagram-v2
   one, and checks repo access ahead of a deploy.
 - `crates/infrastructure/src/repo.rs` — stores each project's configuration
   and allocates its host port on first deploy; the port stays stable across
-  every later redeploy of that project.
+  every later redeploy of that project. Also claims the declared hostnames.
 - `crates/infrastructure/src/docker.rs` — runs `docker compose build` and
   `docker compose up -d` for the build and start stages, and its `services`
   method lists the stack's services beforehand (`compose config --services`)
@@ -262,9 +269,12 @@ stateDiagram-v2
   non-deploy commands not covered by this document.)
 - `crates/infrastructure/src/health.rs` — the health stage: tries a
   Docker-declared healthcheck first, then an HTTP probe, then a plain TCP
-  connect, polling until one passes or the timeout expires.
+  connect, polling until one passes or the timeout expires. With several
+  hostnames declared, the HTTP probe sends the primary one as its `Host`
+  header, since such an application picks its content by host.
 - `crates/infrastructure/src/probe.rs` — the agent's diagnostics (`rpi
-  doctor`): checks Docker/compose availability and ingress configuration.
+  doctor`): checks Docker/compose availability and ingress configuration, including
+  declared hostnames without a route and dropped ones not cleaned up yet.
   Read for contrast — it does not participate in the deploy pipeline
   itself.
 - `crates/infrastructure/src/hostnet.rs` — best-effort local network

@@ -276,7 +276,7 @@ mod tests {
         assert_eq!(cfg.name, "rateme");
         assert_eq!(cfg.service, "web");
         assert_eq!(cfg.container_port, 3000);
-        assert_eq!(cfg.hostname.as_deref(), Some("rateme.example.com"));
+        assert_eq!(cfg.hostnames, ["rateme.example.com"]);
         assert!(text.starts_with("schema = 1\n"));
     }
 

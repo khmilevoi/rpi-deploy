@@ -2,13 +2,15 @@ use std::sync::Arc;
 
 use pi_domain::contracts::{
     Clock, ContainerRuntime, DeploymentHistory, HealthGate, HostNetwork, Ingress, IngressOutcome,
-    LogSink, OverrideStore, ProjectRepository, SecretStore, SecretsWriter, Source,
+    LogSink, OverrideStore, ProjectRepository, RoutePlan, SecretStore, SecretsWriter, Source,
+    SyncReport,
 };
 use pi_domain::entities::{
     ComposeStack, DeployRef, Deployment, DeploymentStatus, ExposeMode, ProjectConfig, StageEvent,
     StageTimeouts,
 };
 use pi_domain::error::DomainError;
+use pi_domain::hostname::HostnameClaim;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -254,6 +256,26 @@ impl DeployProject {
             project.config.name, project.host_port
         ));
 
+        // Names this key holds in the registry but the edge may not serve yet,
+        // and names it no longer declares.
+        let (declared, dropped): (Vec<_>, Vec<_>) = self
+            .projects
+            .hostname_claims(&config.name)
+            .await?
+            .into_iter()
+            .partition(|c| config.hostnames.contains(&c.hostname));
+        let unrouted: Vec<String> = config
+            .hostnames
+            .iter()
+            .filter(|h| !declared.iter().any(|c| c.routed && c.hostname == **h))
+            .cloned()
+            .collect();
+        // Before anything is built or restarted: a name in use outside the
+        // registry must not cost a build, let alone replace a running stack.
+        if !unrouted.is_empty() {
+            self.ingress.check(&unrouted, project.host_port).await?;
+        }
+
         let fetched = tracked(
             &log,
             "fetch",
@@ -396,26 +418,44 @@ impl DeployProject {
             }
         }
 
-        // §11: route hostname only when configured
-        let mut ingress_warning: Option<String> = None;
-        if let Some(hostname) = &config.hostname {
+        // §11: route stage, only when there is something to route or clean up
+        let mut ingress_warnings: Vec<String> = Vec::new();
+        if !config.hostnames.is_empty() || !dropped.is_empty() {
             log.stage(&StageEvent::started("route"));
             let t0 = std::time::Instant::now();
-            match self
-                .ingress
-                .upsert(hostname, project.host_port, log.clone())
-                .await
-            {
-                Ok(IngressOutcome::Applied) => {
-                    log.stage(&StageEvent::ok("route", t0.elapsed()));
-                }
-                Ok(IngressOutcome::Skipped) => {
-                    log.stage(&StageEvent::skipped("route", t0.elapsed()));
-                    ingress_warning = Some(format!(
-                        "warning: hostname {hostname} is declared but ingress is disabled \
-                         on the agent; the app is not publicly reachable — enable it with: \
-                         sudo rpi agent setup --with-cloudflared --cf-token-file <path> --domain <zone>"
-                    ));
+            let plan = RoutePlan {
+                hostnames: config
+                    .hostnames
+                    .iter()
+                    .map(|h| HostnameClaim {
+                        hostname: h.clone(),
+                        routed: !unrouted.contains(h),
+                    })
+                    .collect(),
+                dropped,
+                host_port: project.host_port,
+            };
+            match self.route(&config.name, plan, log.clone()).await {
+                Ok(report) => {
+                    if report.outcome == IngressOutcome::Applied {
+                        log.stage(&StageEvent::ok("route", t0.elapsed()));
+                    } else {
+                        log.stage(&StageEvent::skipped("route", t0.elapsed()));
+                        if !config.hostnames.is_empty() {
+                            let (noun, verb) = match config.hostnames.len() {
+                                1 => ("hostname", "is"),
+                                _ => ("hostnames", "are"),
+                            };
+                            ingress_warnings.push(format!(
+                                "warning: {noun} {} {verb} declared but ingress is disabled \
+                                 on the agent; the app is not publicly reachable — enable it with: \
+                                 sudo rpi agent setup --with-cloudflared --cf-token-file <path> --domain <zone>",
+                                config.hostnames.join(", ")
+                            ));
+                        }
+                    }
+                    ingress_warnings
+                        .extend(report.warnings.iter().map(|w| format!("warning: {w}")));
                 }
                 Err(e) => {
                     log.stage(&StageEvent::failed("route", t0.elapsed()));
@@ -475,11 +515,41 @@ impl DeployProject {
         }
 
         // Emitted last so it sits next to the final summary, not mid-stream.
-        if let Some(w) = &ingress_warning {
+        for w in &ingress_warnings {
             log.line(w);
         }
 
         Ok(fetched.commit_sha)
+    }
+
+    /// Applies the plan and records the result in the registry. Runs as its
+    /// own task so that cancelling the deploy cannot stop it between editing
+    /// cloudflared's config and restarting it, or before the claims are
+    /// settled.
+    async fn route(
+        &self,
+        key: &str,
+        plan: RoutePlan,
+        log: Arc<dyn LogSink>,
+    ) -> Result<SyncReport, DomainError> {
+        let ingress = Arc::clone(&self.ingress);
+        let projects = Arc::clone(&self.projects);
+        let key = key.to_string();
+        tokio::spawn(async move {
+            let hostnames: Vec<String> =
+                plan.hostnames.iter().map(|c| c.hostname.clone()).collect();
+            let report = ingress.sync(plan, log).await?;
+            let routed = match report.outcome {
+                IngressOutcome::Applied => hostnames,
+                IngressOutcome::Skipped => Vec::new(),
+            };
+            projects
+                .settle_hostnames(&key, &routed, &report.released)
+                .await?;
+            Ok(report)
+        })
+        .await
+        .map_err(|e| DomainError::Ingress(format!("route stage aborted: {e}")))?
     }
 }
 
@@ -527,7 +597,7 @@ mod tests {
             compose_path: "docker-compose.yml".into(),
             service: "web".into(),
             container_port: 3000,
-            hostname: Some("rateme.isskelo.com".into()),
+            hostnames: vec!["rateme.isskelo.com".into()],
             expose: ExposeMode::default(),
             healthcheck: HealthcheckConfig::default(),
             timeouts: StageTimeoutOverrides::default(),
@@ -535,6 +605,21 @@ mod tests {
             command_timeout_secs: None,
             environment: None,
             secret_groups: Vec::new(),
+        }
+    }
+
+    fn claim(hostname: &str, routed: bool) -> HostnameClaim {
+        HostnameClaim {
+            hostname: hostname.into(),
+            routed,
+        }
+    }
+
+    fn synced(outcome: IngressOutcome) -> SyncReport {
+        SyncReport {
+            outcome,
+            released: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -565,6 +650,12 @@ mod tests {
         projects
             .expect_mark_deploy_success()
             .returning(|_, _, _| Ok(()));
+        projects.expect_hostname_claims().returning(|_| Ok(vec![]));
+        projects
+            .expect_settle_hostnames()
+            .returning(|_, _, _| Ok(()));
+        let mut ingress = MockIngress::new();
+        ingress.expect_check().returning(|_, _| Ok(()));
         Mocks {
             source: MockSource::new(),
             runtime: MockContainerRuntime::new(),
@@ -576,7 +667,7 @@ mod tests {
             secrets: MockSecretStore::new(),
             secrets_writer: MockSecretsWriter::new(),
             health: MockHealthGate::new(),
-            ingress: MockIngress::new(),
+            ingress,
             host_network: MockHostNetwork::new(),
             clock,
         }
@@ -693,12 +784,16 @@ mod tests {
             });
         let stage_order = Arc::clone(&order);
         m.ingress
-            .expect_upsert()
-            .withf(|h, hp, _| h == "rateme.isskelo.com" && *hp == 8000)
+            .expect_sync()
+            .withf(|plan, _| {
+                plan.hostnames == [claim("rateme.isskelo.com", false)]
+                    && plan.dropped.is_empty()
+                    && plan.host_port == 8000
+            })
             .times(1)
-            .returning(move |_, _, _| {
+            .returning(move |_, _| {
                 stage_order.lock().unwrap().push("ingress");
-                Ok(IngressOutcome::Applied)
+                Ok(synced(IngressOutcome::Applied))
             });
         m.gc_runtime.checkpoint();
         let stage_order = Arc::clone(&order);
@@ -819,7 +914,7 @@ mod tests {
         let mut m = mocks();
         let mut cfg = sample_config();
         cfg.expose = ExposeMode::Lan;
-        cfg.hostname = None;
+        cfg.hostnames = Vec::new();
 
         m.projects.expect_upsert().returning(|c| {
             Ok(Project {
@@ -858,7 +953,7 @@ mod tests {
         m.runtime.expect_up().returning(|_, _| Ok(()));
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
-        m.ingress.expect_upsert().times(0);
+        m.ingress.expect_sync().times(0);
         m.host_network.expect_primary_ipv4().returning(|| None);
         m.history.expect_mark_running().returning(|_, _| Ok(()));
         m.history
@@ -891,14 +986,14 @@ mod tests {
         m.runtime.expect_up().returning(|_, _| Ok(()));
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
-        m.ingress.expect_upsert().times(0);
+        m.ingress.expect_sync().times(0);
         m.host_network
             .expect_primary_ipv4()
             .returning(|| Some("192.168.1.50".parse().unwrap()));
 
         let mut config = sample_config();
         config.expose = ExposeMode::Lan;
-        config.hostname = None;
+        config.hostnames = Vec::new();
         let sink = CollectSink::new();
 
         let result = build(m)
@@ -932,12 +1027,12 @@ mod tests {
         m.runtime.expect_up().returning(|_, _| Ok(()));
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
-        m.ingress.expect_upsert().times(0);
+        m.ingress.expect_sync().times(0);
         m.host_network.expect_primary_ipv4().returning(|| None);
 
         let mut config = sample_config();
         config.expose = ExposeMode::Lan;
-        config.hostname = None;
+        config.hostnames = Vec::new();
         let sink = CollectSink::new();
 
         let result = build(m)
@@ -971,14 +1066,14 @@ mod tests {
         m.runtime.expect_up().returning(|_, _| Ok(()));
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
-        m.ingress.expect_upsert().times(0);
+        m.ingress.expect_sync().times(0);
         m.host_network
             .expect_primary_ipv4()
             .returning(|| Some("93.184.216.34".parse().unwrap()));
 
         let mut config = sample_config();
         config.expose = ExposeMode::Lan;
-        config.hostname = None;
+        config.hostnames = Vec::new();
         let sink = CollectSink::new();
 
         let result = build(m)
@@ -1075,7 +1170,7 @@ mod tests {
             .returning(|_, _| Err(DomainError::Runtime("compose build exited with 1".into())));
         m.runtime.expect_up().times(0);
         m.health.expect_check().times(0);
-        m.ingress.expect_upsert().times(0);
+        m.ingress.expect_sync().times(0);
         m.history.expect_mark_running().returning(|_, _| Ok(()));
         m.history
             .expect_record_finished()
@@ -1290,8 +1385,8 @@ mod tests {
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
         m.ingress
-            .expect_upsert()
-            .returning(|_, _, _| Ok(IngressOutcome::Applied));
+            .expect_sync()
+            .returning(|_, _| Ok(synced(IngressOutcome::Applied)));
 
         let deploy = build(m);
         let sink = CollectSink::new();
@@ -1344,7 +1439,7 @@ mod tests {
         m.health
             .expect_check()
             .returning(|_, _, _| Err(DomainError::HealthCheck("timed out after 60s".into())));
-        m.ingress.expect_upsert().times(0);
+        m.ingress.expect_sync().times(0);
 
         let deploy = build(m);
         let sink = CollectSink::new();
@@ -1366,6 +1461,246 @@ mod tests {
         );
     }
 
+    /// A project registry holding `claims` that records every settlement.
+    type Settled = Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>>;
+
+    fn projects_with_claims(claims: Vec<HostnameClaim>) -> (MockProjectRepository, Settled) {
+        let settled = Settled::default();
+        let mut projects = MockProjectRepository::new();
+        projects.expect_upsert().returning(|c| {
+            Ok(Project {
+                config: c.clone(),
+                host_port: 8000,
+                created_at: 1,
+                on_create_done: false,
+                last_success_at: None,
+                last_commit_sha: None,
+            })
+        });
+        projects
+            .expect_mark_deploy_success()
+            .returning(|_, _, _| Ok(()));
+        projects
+            .expect_hostname_claims()
+            .returning(move |_| Ok(claims.clone()));
+        let sink = Arc::clone(&settled);
+        projects
+            .expect_settle_hostnames()
+            .returning(move |_, routed, released| {
+                sink.lock()
+                    .unwrap()
+                    .push((routed.to_vec(), released.to_vec()));
+                Ok(())
+            });
+        (projects, settled)
+    }
+
+    /// Everything up to and including the health gate succeeds.
+    fn passing_pipeline(m: &mut Mocks) {
+        m.source.expect_fetch().returning(|_, _, _| {
+            Ok(FetchedSource {
+                workdir: PathBuf::from("/tmp/w"),
+                commit_sha: SHA.into(),
+            })
+        });
+        m.secrets
+            .expect_load()
+            .returning(|_| Ok(SecretGroup::default()));
+        m.overrides
+            .expect_path()
+            .returning(|_| PathBuf::from("/tmp/o.yml"));
+        m.overrides
+            .expect_write()
+            .returning(|_, _, _, _, _, _, _| Ok(PathBuf::from("/tmp/o.yml")));
+        m.runtime
+            .expect_services()
+            .returning(|_| Ok(vec!["web".into()]));
+        m.runtime.expect_up().returning(|_, _| Ok(()));
+        m.runtime.expect_ps().returning(|_| Ok(vec![]));
+        m.health.expect_check().returning(|_, _, _| Ok(()));
+        m.history.expect_mark_running().returning(|_, _| Ok(()));
+        m.history
+            .expect_record_finished()
+            .returning(|_, _, _, _, _| Ok(()));
+    }
+
+    async fn run(
+        m: Mocks,
+        config: ProjectConfig,
+        sink: Arc<CollectSink>,
+        cancel: CancellationToken,
+    ) -> Result<Deployment, DomainError> {
+        build(m)
+            .execute(
+                "dep-hosts".into(),
+                config,
+                DeployRef::Branch("main".into()),
+                sink,
+                cancel,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_name_in_use_outside_the_registry_fails_before_fetch() {
+        // No source/runtime expectations: reaching either would panic.
+        let mut m = mocks();
+        let (projects, settled) =
+            projects_with_claims(vec![claim("a.x", true), claim("b.x", false)]);
+        m.projects = projects;
+        m.history.expect_mark_running().returning(|_, _| Ok(()));
+        m.history
+            .expect_record_finished()
+            .returning(|_, _, _, _, _| Ok(()));
+        m.ingress = MockIngress::new();
+        m.ingress
+            .expect_check()
+            .withf(|names, port| names == ["b.x"] && *port == 8000)
+            .times(1)
+            .returning(|_, _| Err(DomainError::Conflict("b.x is taken".into())));
+
+        let mut cfg = sample_config();
+        cfg.hostnames = vec!["a.x".into(), "b.x".into()];
+        let err = run(m, cfg, CollectSink::new(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Conflict(_)), "got: {err}");
+        assert!(settled.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropped_names_are_cleaned_up_and_released_even_when_none_are_left() {
+        let mut m = mocks();
+        let (projects, settled) =
+            projects_with_claims(vec![claim("gone.x", true), claim("stuck.x", true)]);
+        m.projects = projects;
+        passing_pipeline(&mut m);
+        m.runtime.expect_build().returning(|_, _| Ok(()));
+        m.ingress
+            .expect_sync()
+            .withf(|plan, _| {
+                plan.hostnames.is_empty()
+                    && plan.dropped == [claim("gone.x", true), claim("stuck.x", true)]
+            })
+            .times(1)
+            .returning(|_, _| {
+                Ok(SyncReport {
+                    outcome: IngressOutcome::Applied,
+                    released: vec!["gone.x".into()],
+                    warnings: vec!["stuck.x was not removed".into()],
+                })
+            });
+        let mut cfg = sample_config();
+        cfg.hostnames = Vec::new();
+        let sink = CollectSink::new();
+        let done = run(m, cfg, sink, CancellationToken::new()).await.unwrap();
+        assert_eq!(done.status, DeploymentStatus::Success);
+        assert!(done.log_tail.contains("warning: stuck.x was not removed"));
+        assert_eq!(
+            *settled.lock().unwrap(),
+            [(vec![], vec!["gone.x".to_string()])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_leaves_dropped_names_for_the_next_deploy() {
+        let mut m = mocks();
+        let (projects, settled) =
+            projects_with_claims(vec![claim("a.x", true), claim("gone.x", true)]);
+        m.projects = projects;
+        passing_pipeline(&mut m);
+        m.runtime
+            .expect_build()
+            .returning(|_, _| Err(DomainError::Runtime("boom".into())));
+        m.ingress.expect_sync().times(0);
+        let mut cfg = sample_config();
+        cfg.hostnames = vec!["a.x".into()];
+        run(m, cfg, CollectSink::new(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(settled.lock().unwrap().is_empty());
+    }
+
+    /// Blocks inside `sync` until told to go on, so a test can cancel there.
+    struct SlowIngress {
+        entered: Arc<tokio::sync::Notify>,
+        proceed: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Ingress for SlowIngress {
+        async fn check(&self, _: &[String], _: u16) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn sync(&self, _: RoutePlan, _: Arc<dyn LogSink>) -> Result<SyncReport, DomainError> {
+            self.entered.notify_one();
+            self.proceed.notified().await;
+            Ok(synced(IngressOutcome::Applied))
+        }
+        async fn remove(
+            &self,
+            _: &[HostnameClaim],
+            _: u16,
+            _: Arc<dyn LogSink>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_the_route_stage_does_not_cut_it_short() {
+        let mut m = mocks();
+        let (projects, settled) = projects_with_claims(vec![claim("rateme.isskelo.com", false)]);
+        passing_pipeline(&mut m);
+        m.runtime.expect_build().returning(|_, _| Ok(()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let deploy = DeployProject::new(
+            Arc::new(m.source),
+            Arc::new(m.runtime),
+            Arc::new(projects),
+            Arc::new(m.history),
+            Arc::new(m.overrides),
+            Arc::new(m.secrets),
+            Arc::new(m.secrets_writer),
+            Arc::new(m.health),
+            Arc::new(SlowIngress {
+                entered: Arc::clone(&entered),
+                proceed: Arc::clone(&proceed),
+            }),
+            Arc::new(m.host_network),
+            Arc::new(m.clock),
+            RunGc::new(Arc::new(m.gc_runtime), Arc::new(m.disk), 85),
+            StageTimeouts::default(),
+            1,
+        );
+        let cancel = CancellationToken::new();
+        let execute = deploy.execute(
+            "dep-cancel".into(),
+            sample_config(),
+            DeployRef::Branch("main".into()),
+            CollectSink::new(),
+            cancel.clone(),
+        );
+        let (result, ()) = tokio::join!(execute, async {
+            entered.notified().await;
+            cancel.cancel();
+        });
+        assert!(matches!(result, Err(DomainError::Canceled)));
+        assert!(settled.lock().unwrap().is_empty(), "still in flight");
+        proceed.notify_one();
+        for _ in 0..200 {
+            if !settled.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            *settled.lock().unwrap(),
+            [(vec!["rateme.isskelo.com".to_string()], vec![])]
+        );
+    }
+
     #[tokio::test]
     async fn project_without_hostname_skips_ingress() {
         let mut m = mocks();
@@ -1378,10 +1713,10 @@ mod tests {
         m.runtime.expect_up().returning(|_, _| Ok(()));
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
-        m.ingress.expect_upsert().times(0);
+        m.ingress.expect_sync().times(0);
 
         let mut config = sample_config();
-        config.hostname = None;
+        config.hostnames = Vec::new();
 
         let deploy = build(m);
         let result = deploy
@@ -1435,9 +1770,9 @@ mod tests {
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
         m.ingress
-            .expect_upsert()
+            .expect_sync()
             .times(1)
-            .returning(|_, _, _| Ok(IngressOutcome::Skipped));
+            .returning(|_, _| Ok(synced(IngressOutcome::Skipped)));
         m.history.expect_mark_running().returning(|_, _| Ok(()));
         m.history
             .expect_record_finished()
@@ -1703,8 +2038,8 @@ mod tests {
             .returning(|p, _, _, _, _, _, _| Ok(PathBuf::from("/ov").join(p)));
         m.health.expect_check().returning(|_, _, _| Ok(()));
         m.ingress
-            .expect_upsert()
-            .returning(|_, _, _| Ok(IngressOutcome::Applied));
+            .expect_sync()
+            .returning(|_, _| Ok(synced(IngressOutcome::Applied)));
         m.history.expect_mark_running().returning(|_, _| Ok(()));
         m.history
             .expect_record_finished()
@@ -1734,10 +2069,10 @@ mod tests {
 
         let mut config_a = sample_config();
         config_a.name = "a".into();
-        config_a.hostname = None;
+        config_a.hostnames = Vec::new();
         let mut config_b = sample_config();
         config_b.name = "b".into();
-        config_b.hostname = None;
+        config_b.hostnames = Vec::new();
 
         let (ra, rb) = tokio::join!(
             deploy.execute(
@@ -1777,8 +2112,8 @@ mod tests {
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
         m.ingress
-            .expect_upsert()
-            .returning(|_, _, _| Ok(IngressOutcome::Applied));
+            .expect_sync()
+            .returning(|_, _| Ok(synced(IngressOutcome::Applied)));
         m.gc_runtime.checkpoint();
         m.gc_runtime
             .expect_prune_images()
@@ -1847,8 +2182,8 @@ mod tests {
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
         m.ingress
-            .expect_upsert()
-            .returning(|_, _, _| Ok(IngressOutcome::Skipped));
+            .expect_sync()
+            .returning(|_, _| Ok(synced(IngressOutcome::Skipped)));
 
         let deploy = build(m);
         let sink = CollectSink::new();
@@ -1883,8 +2218,8 @@ mod tests {
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
         m.ingress
-            .expect_upsert()
-            .returning(|_, _, _| Ok(IngressOutcome::Applied));
+            .expect_sync()
+            .returning(|_, _| Ok(synced(IngressOutcome::Applied)));
         m.gc_runtime.checkpoint();
         m.gc_runtime
             .expect_prune_images()
@@ -1923,10 +2258,10 @@ mod tests {
         m.runtime.expect_up().returning(|_, _| Ok(()));
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
-        m.ingress.expect_upsert().times(0);
+        m.ingress.expect_sync().times(0);
 
         let mut config = sample_config();
-        config.hostname = None;
+        config.hostnames = Vec::new();
 
         let deploy = build(m);
         let sink = CollectSink::new();
@@ -1952,7 +2287,7 @@ mod tests {
     fn env_sample_config(on_create: Option<&str>) -> ProjectConfig {
         let mut config = sample_config();
         config.name = "rateme--test".into();
-        config.hostname = None;
+        config.hostnames = Vec::new();
         config.environment = Some(pi_domain::entities::EnvironmentMeta {
             env: "test".into(),
             base: "rateme".into(),
@@ -1974,6 +2309,12 @@ mod tests {
         let mut m = mocks();
         // fresh expectation below replaces the unbounded default from mocks()
         m.projects.checkpoint();
+        m.projects
+            .expect_hostname_claims()
+            .returning(|_| Ok(vec![]));
+        m.projects
+            .expect_settle_hostnames()
+            .returning(|_, _, _| Ok(()));
         let cfg = env_sample_config(Some("seed"));
 
         m.projects.expect_upsert().times(1).returning(|c| {
@@ -2179,6 +2520,12 @@ mod tests {
         let mut m = mocks();
         // fresh expectation below replaces the unbounded default from mocks()
         m.projects.checkpoint();
+        m.projects
+            .expect_hostname_claims()
+            .returning(|_| Ok(vec![]));
+        m.projects
+            .expect_settle_hostnames()
+            .returning(|_, _, _| Ok(()));
         ok_pre_stages(&mut m);
         m.projects
             .expect_mark_deploy_success()
@@ -2194,8 +2541,8 @@ mod tests {
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
         m.ingress
-            .expect_upsert()
-            .returning(|_, _, _| Ok(IngressOutcome::Applied));
+            .expect_sync()
+            .returning(|_, _| Ok(synced(IngressOutcome::Applied)));
 
         let result = build(m)
             .execute(
@@ -2263,8 +2610,8 @@ mod tests {
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
         m.ingress
-            .expect_upsert()
-            .returning(|_, _, _| Ok(IngressOutcome::Applied));
+            .expect_sync()
+            .returning(|_, _| Ok(synced(IngressOutcome::Applied)));
         m.history.expect_mark_running().returning(|_, _| Ok(()));
         m.history
             .expect_record_finished()
@@ -2314,6 +2661,12 @@ mod tests {
     async fn successful_deploy_records_the_commit_sha_on_the_project() {
         let mut m = mocks();
         m.projects.checkpoint();
+        m.projects
+            .expect_hostname_claims()
+            .returning(|_| Ok(vec![]));
+        m.projects
+            .expect_settle_hostnames()
+            .returning(|_, _, _| Ok(()));
         m.projects.expect_upsert().returning(|c| {
             Ok(Project {
                 config: c.clone(),
@@ -2352,8 +2705,8 @@ mod tests {
         m.runtime.expect_ps().returning(|_| Ok(vec![]));
         m.health.expect_check().returning(|_, _, _| Ok(()));
         m.ingress
-            .expect_upsert()
-            .returning(|_, _, _| Ok(IngressOutcome::Applied));
+            .expect_sync()
+            .returning(|_, _| Ok(synced(IngressOutcome::Applied)));
         m.history.expect_mark_running().returning(|_, _| Ok(()));
         m.history
             .expect_record_finished()
@@ -2377,7 +2730,7 @@ mod tests {
         ok_pre_stages(&mut m);
         let mut config = config_with_groups(vec!["common".into(), "preview".into()]);
         config.name = "myapp--branch--x".into();
-        config.hostname = None;
+        config.hostnames = Vec::new();
         set_env_base(&mut config, "myapp");
 
         m.secrets.expect_load().returning(|r| match r {
@@ -2427,7 +2780,7 @@ mod tests {
         let mut m = mocks();
         ok_pre_stages(&mut m);
         let mut config = config_with_groups(vec!["preview".into()]);
-        config.hostname = None;
+        config.hostnames = Vec::new();
         set_env_base(&mut config, "myapp");
         m.secrets
             .expect_load()
@@ -2456,7 +2809,7 @@ mod tests {
         let mut m = mocks();
         ok_pre_stages(&mut m);
         let mut config = config_with_groups(vec!["preview".into()]);
-        config.hostname = None;
+        config.hostnames = Vec::new();
         set_env_base(&mut config, "myapp");
         m.secrets.expect_load().returning(|r| match r {
             GroupRef::Named { .. } => Ok(group_with(&[("DB_PASSWORD", "group-secret-value")])),
@@ -2499,7 +2852,7 @@ mod tests {
         let mut config = config_with_groups(vec!["common".into()]);
         config.name = "myapp".into();
         config.environment = None;
-        config.hostname = None;
+        config.hostnames = Vec::new();
         m.secrets.expect_load().returning(|r| match r {
             GroupRef::Named { base, .. } if base == "myapp" => Ok(group_with(&[("A", "1")])),
             GroupRef::Key(_) => Ok(SecretGroup::default()),

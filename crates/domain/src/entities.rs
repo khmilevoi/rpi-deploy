@@ -254,8 +254,9 @@ pub struct ProjectConfig {
     pub service: String,
     /// Container port of the public service ([ingress].port).
     pub container_port: u16,
-    /// FQDN ([ingress].hostname). In v0.1 only stored (ingress — v0.2).
-    pub hostname: Option<String>,
+    /// Public FQDNs ([ingress].hostname), all routed to `service`. The first
+    /// is the primary one (`primary_hostname`). Empty: no public ingress.
+    pub hostnames: Vec<String>,
     /// How the host port should be exposed. Defaults private for existing configs.
     pub expose: ExposeMode,
     /// Health gate settings ([healthcheck] from rpi.toml). Not persisted in DB.
@@ -276,6 +277,14 @@ pub struct ProjectConfig {
     /// Empty means only the deploy key's own bundle is injected — the
     /// behavior of every version before groups existed.
     pub secret_groups: Vec<String>,
+}
+
+impl ProjectConfig {
+    /// The name `RPI_HOSTNAME`, the deploy stamp and the healthcheck's `Host`
+    /// header use.
+    pub fn primary_hostname(&self) -> Option<&str> {
+        self.hostnames.first().map(String::as_str)
+    }
 }
 
 /// Registered project: config + allocated host port (§4).

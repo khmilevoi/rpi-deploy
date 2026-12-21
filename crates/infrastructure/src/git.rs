@@ -577,7 +577,7 @@ mod integration {
             compose_path: "docker-compose.yml".into(),
             service: "web".into(),
             container_port: 3000,
-            hostname: None,
+            hostnames: Vec::new(),
             expose: ExposeMode::default(),
             healthcheck: HealthcheckConfig::default(),
             timeouts: StageTimeoutOverrides::default(),

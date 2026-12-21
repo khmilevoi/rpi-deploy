@@ -92,7 +92,7 @@ That's it — `rpi ls` shows the project, its host port, and its public hostname
 - **Staged pipeline view** — `fetch → build → start → health → route → gc`, each stage collapsing into a timed `✓ build (48.3s)` summary.
 - **Private repos without friction** — a deploy-key preflight verifies repo access before the pipeline and registers a read-only deploy key through your local `gh` (the token never leaves your machine, the private key never leaves the Pi). Without `gh` it prints the key and continues by itself once you add it — even picking up a `gh auth login` you run mid-wait.
 - **Encrypted secrets** — `.env` plus arbitrary secret files, sent encrypted, stored age-encrypted on the agent, written into the checkout at deploy time (`.env` `0600`, secret files `0644` by default, both overridable with `[secrets].file_mode`). A named **secret group** is pushed once and attached from `[secrets].groups`, so every branch preview of the project inherits it instead of uploading its own copy.
-- **Cloudflare Tunnel ingress** — one command installs `cloudflared`, creates or adopts the tunnel, and manages DNS entirely through the Cloudflare API. Hand-built tunnels are adopted without a rewrite or downtime.
+- **Cloudflare Tunnel ingress** — one command installs `cloudflared`, creates or adopts the tunnel, and manages DNS entirely through the Cloudflare API. A project can answer on several hostnames. Hand-built tunnels are adopted without a rewrite or downtime.
 - **Stable ports & health checks** — the agent allocates a stable host port per project, writes a Compose override, and probes HTTP (or TCP) before declaring success.
 - **Latest-wins deploy queue** — a deploy pushed while another is running queues behind it, and a newer one supersedes whatever is *waiting*, so a burst of pushes runs the first and the last, not every one; `rpi deploy --cancel` aborts the running deploy.
 - **Admin commands** — declare `[commands]` in `rpi.toml` and run them inside the service container with `rpi command`.
@@ -299,6 +299,7 @@ compose = "docker-compose.yml"  # Compose file inside the repository
 service = "web"                 # Compose service that receives traffic
 port = 3000                     # port inside the container
 hostname = "app.example.com"    # optional: public ingress (Cloudflare Tunnel)
+# hostname = ["app.example.com", "admin.example.com"]   # or several, primary first
 # expose = "lan"                # optional: bind 0.0.0.0 instead of 127.0.0.1
 
 [healthcheck]
@@ -321,6 +322,16 @@ up = "2m"
 ```
 
 For a worker, bot, or internal service that needs no public HTTP ingress, simply omit `ingress.hostname`.
+
+### Several hostnames
+
+`ingress.hostname` also takes a list. Every name routes to the same service and port, and the application tells them apart by `Host`.
+
+- The first name is the primary one: it is what `RPI_HOSTNAME`, the deploy summary, and the `Host` header of the HTTP healthcheck use. (With a single name the healthcheck keeps sending `Host: 127.0.0.1:<port>`.)
+- Each deploy creates the cloudflared rule and DNS record of every listed name and removes those of names dropped from the list. `rpi rm` and `rpi env destroy` remove all of them.
+- A name belongs to one project or environment at a time. The deploy fails, before building anything, if another one holds it, if a DNS record that does not point at this tunnel exists, or if a hand-written `config.yml` rule routes it elsewhere — delete that rule first.
+- Wildcards are not supported. Cloudflare's free Universal SSL covers only one level below the zone, so prefer `app-admin.example.com` to `admin.app.example.com`.
+- Lists require a CLI and an agent `>= 0.28.0` (the `multi-hostname` capability).
 
 Field notes:
 
@@ -391,7 +402,7 @@ on_create = "migrate"       # optional; runs once, after the first successful he
 rpi deploy --env preview --vars BRANCH_NAME=feature/login
 ```
 
-- The overlay merges onto the base field by field — scalars replace, tables merge key by key, `[commands]` and array fields replace wholesale, and an explicit `""` resets a field to unset. The deployed project key becomes `<base>--<env>`, or `<base>--<env>--<slug>` when the config references `${env.slug}`, and its hostname must differ from the base project's.
+- The overlay merges onto the base field by field — scalars replace, tables merge key by key, `[commands]` and array fields replace wholesale, and an explicit `""` resets a field to unset. The deployed project key becomes `<base>--<env>`, or `<base>--<env>--<slug>` when the config references `${env.slug}`, and none of its hostnames may be one of the base project's.
 - `rpi config show --env preview --vars BRANCH_NAME=feature/login` prints the fully resolved config, plus a `[runtime]` preview of the `RPI_*` variables, without touching the agent — the way to check what a deploy would actually send.
 - `rpi env destroy`/`reset-data` take the same `<env>` and `--vars` as the deploy; when the overlay is gone or no longer resolves, `--full-key <key>` (from `rpi env ls`) targets an environment without reading any config file.
 - `rpi env ls` without `--all` resolves the base `rpi.toml` just to learn the project name it filters by, so it takes `--vars` too; `rpi env ls --all` reads no config file at all and is the way out if that resolution fails.

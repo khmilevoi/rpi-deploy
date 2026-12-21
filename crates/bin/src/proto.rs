@@ -42,7 +42,12 @@ pub struct ProjectDto {
     pub compose: String,
     pub service: String,
     pub port: u16,
+    /// The primary hostname: all that peers older than `hostnames` know.
     pub hostname: Option<String>,
+    /// Every declared hostname, primary first. Absent from an old CLI, whose
+    /// `hostname` is then the whole truth: it cannot parse a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostnames: Option<Vec<String>>,
     #[serde(default)]
     pub expose: Option<String>,
     #[serde(default)]
@@ -55,6 +60,11 @@ pub struct ProjectDto {
     pub secret_groups: Vec<String>,
 }
 
+/// Combines the legacy single name with the list a newer peer sends.
+pub fn all_hostnames(hostname: Option<String>, hostnames: Option<Vec<String>>) -> Vec<String> {
+    hostnames.unwrap_or_else(|| hostname.into_iter().collect())
+}
+
 impl From<ProjectDto> for ProjectConfig {
     fn from(dto: ProjectDto) -> ProjectConfig {
         let command_timeout_secs = dto.timeouts.as_ref().and_then(|t| t.command_secs);
@@ -65,7 +75,7 @@ impl From<ProjectDto> for ProjectConfig {
             compose_path: dto.compose,
             service: dto.service,
             container_port: dto.port,
-            hostname: dto.hostname,
+            hostnames: all_hostnames(dto.hostname, dto.hostnames),
             expose: dto
                 .expose
                 .as_deref()
@@ -105,7 +115,8 @@ impl From<&ProjectConfig> for ProjectDto {
             compose: config.compose_path.clone(),
             service: config.service.clone(),
             port: config.container_port,
-            hostname: config.hostname.clone(),
+            hostname: config.primary_hostname().map(str::to_string),
+            hostnames: Some(config.hostnames.clone()),
             expose: Some(config.expose.as_str().to_string()),
             healthcheck: Some(HealthcheckDto {
                 path: config.healthcheck.path.clone(),
@@ -460,6 +471,9 @@ pub struct CommandRunRequest {
 pub struct RemoveResponse {
     pub project: String,
     pub hostname: Option<String>,
+    /// Every removed hostname; absent from an old agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostnames: Option<Vec<String>>,
     pub volumes_removed: bool,
 }
 
@@ -467,7 +481,8 @@ impl From<RemoveReport> for RemoveResponse {
     fn from(r: RemoveReport) -> RemoveResponse {
         RemoveResponse {
             project: r.project,
-            hostname: r.hostname,
+            hostname: r.hostnames.first().cloned(),
+            hostnames: Some(r.hostnames),
             volumes_removed: r.volumes_removed,
         }
     }
@@ -597,6 +612,9 @@ pub struct ProjectViewDto {
     pub repo: String,
     pub branch: String,
     pub hostname: Option<String>,
+    /// Every declared hostname, primary first; absent from an old agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostnames: Option<Vec<String>>,
     pub host_port: u16,
     pub expose: String,
     /// Detected LAN ip for expose=lan projects; absent for private or when the
@@ -613,7 +631,8 @@ impl From<ProjectView> for ProjectViewDto {
             name: v.name,
             repo: v.repo,
             branch: v.branch,
-            hostname: v.hostname,
+            hostname: v.hostnames.first().cloned(),
+            hostnames: Some(v.hostnames),
             host_port: v.host_port,
             expose: v.expose.as_str().to_string(),
             lan_ip: v.lan_ip.map(|ip| ip.to_string()),
@@ -668,6 +687,7 @@ mod tests {
             service: "web".into(),
             port: 3000,
             hostname: None,
+            hostnames: None,
             expose: None,
             healthcheck: None,
             timeouts: None,
@@ -723,7 +743,7 @@ mod tests {
             name: "a".into(),
             repo: "r".into(),
             branch: "main".into(),
-            hostname: None,
+            hostnames: Vec::new(),
             host_port: 8000,
             expose: pi_domain::entities::ExposeMode::Lan,
             lan_ip: None,
@@ -740,7 +760,7 @@ mod tests {
             name: "a".into(),
             repo: "r".into(),
             branch: "main".into(),
-            hostname: None,
+            hostnames: Vec::new(),
             host_port: 8000,
             expose: pi_domain::entities::ExposeMode::Lan,
             lan_ip: Some("192.168.1.50".parse().unwrap()),
@@ -774,7 +794,7 @@ mod tests {
             compose_path: "docker-compose.yml".into(),
             service: "web".into(),
             container_port: 3000,
-            hostname: None,
+            hostnames: Vec::new(),
             expose: Default::default(),
             healthcheck: Default::default(),
             timeouts: Default::default(),
@@ -805,7 +825,7 @@ mod tests {
             compose_path: "docker-compose.yml".into(),
             service: "web".into(),
             container_port: 3000,
-            hostname: None,
+            hostnames: Vec::new(),
             expose: Default::default(),
             healthcheck: Default::default(),
             timeouts: Default::default(),
@@ -893,5 +913,25 @@ mod tests {
         let json = r#"{"project":{"name":"myapp","repo":"r","branch":"b","compose":"c","service":"web","port":3000,"hostname":null},"ref":null}"#;
         let req: DeployRequest = serde_json::from_str(json).unwrap();
         assert!(req.environment.is_none());
+    }
+
+    #[test]
+    fn hostname_lists_survive_the_wire_and_degrade_for_old_peers() {
+        let old_cli = r#"{"name":"a","repo":"r","branch":"main","compose":"c","service":"web","port":80,"hostname":"a.x"}"#;
+        let dto: ProjectDto = serde_json::from_str(old_cli).unwrap();
+        let mut config = ProjectConfig::from(dto);
+        assert_eq!(config.hostnames, ["a.x"], "old CLI, new agent");
+
+        config.hostnames.push("b.x".into());
+        let json = serde_json::to_value(ProjectDto::from(&config)).unwrap();
+        assert_eq!(json["hostname"], "a.x", "what an old agent reads");
+        let back: ProjectDto = serde_json::from_value(json).unwrap();
+        assert_eq!(ProjectConfig::from(back).hostnames, ["a.x", "b.x"]);
+
+        // A new CLI clearing its hostnames is not mistaken for an old one.
+        config.hostnames.clear();
+        let json = serde_json::to_value(ProjectDto::from(&config)).unwrap();
+        let back: ProjectDto = serde_json::from_value(json).unwrap();
+        assert!(ProjectConfig::from(back).hostnames.is_empty());
     }
 }

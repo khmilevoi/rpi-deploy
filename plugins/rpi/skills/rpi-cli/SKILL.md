@@ -357,3 +357,21 @@ Run focused tests first, then the workspace suite when practical:
 cargo test -p pi
 cargo test --workspace
 ```
+
+## Several Public Hostnames
+
+`[ingress].hostname` may be a list (see `rpi-toml`). For operators:
+
+- `rpi ls` shows the primary name and a count, e.g. `app.example.com (+2)`;
+  `rpi config show` prints the whole list, and `rpi rm` names every hostname it
+  removed.
+- `hostname '...' is already used by '<key>'` (HTTP 409): another project or
+  environment holds the name. Deploy that one without it, or remove it, first.
+- `already has a DNS record that rpi does not own` / `already routed to ... in
+  cloudflared's config.yml`: something outside rpi uses the name. Nothing was
+  built or restarted; delete the record or rule, or pick another name.
+- `rpi doctor` fails `ingress cleanup` when a dropped name's route or DNS
+  record could not be removed yet. Deploying the project again retries it.
+- Several names require a CLI and an agent `>= 0.28.0` (the `multi-hostname`
+  capability); against an older agent the deploy stops with an update hint. A
+  single name works with any version.

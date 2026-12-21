@@ -61,12 +61,15 @@ flowchart TD
    A single SQLite file inside the data directory holds one row per
    configured project (its Git repository and branch, which compose file and
    service to run, which container port maps to which host port, its public
-   hostname/exposure setting, and any custom commands with their timeout),
+   hostnames/exposure setting, and any custom commands with their timeout),
    and one row per deploy attempt (which commit was deployed, its status —
    queued, running, succeeded, failed, or interrupted — its start/finish
    times, and a short trailing excerpt of its log output). The database
    enforces that project names and host ports are each unique, so two
-   projects can never collide on the same port. Old, finished deploy rows
+   projects can never collide on the same port. A separate table records
+   which project holds each public hostname and whether it was ever routed,
+   which makes hostnames unique across projects too and remembers dropped
+   ones until their routes are cleaned up. Old, finished deploy rows
    for a project are pruned automatically whenever a new deploy is queued,
    keeping only a configurable number of recent ones per project — a
    deployment that's still queued or running is never pruned, no matter how

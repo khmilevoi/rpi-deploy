@@ -1,7 +1,7 @@
 # Multiple public hostnames per project — Design
 
 Date: 2026-12-21
-Status: draft, awaiting owner approval
+Status: approved 2026-12-22
 Extends: `2026-07-24-environment-overlays-design.md` (hostname-hijack check),
 `2026-07-12-compat-versioning-design.md` (feature handshake).
 

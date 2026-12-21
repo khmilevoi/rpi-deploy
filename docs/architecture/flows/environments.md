@@ -36,8 +36,8 @@ sequenceDiagram
         alt key exists with the opposite kind (base vs environment)
             Reg-->>API: conflicting registration
             API-->>CLI: 409 - kind mismatch
-        else environment deploy with a hostname matching the registered base project's hostname
-            API-->>CLI: 409 - hostname collision with base
+        else a hostname belongs to the base project, or to any other project or environment
+            API-->>CLI: 409 - hostname collision, naming the holder
         else compatible or unregistered
             API->>P: run pipeline (fetch..start..health..route..on_create..gc)
             P-->>API: stage events, then final status
@@ -195,10 +195,11 @@ sequenceDiagram
      name substituted straight into the hostname (a `/` in a branch name like
      `feature/login` is invalid DNS), which is why `${env.slug}`, already
      sanitized, is the input meant for that field. Separately, if the merged
-     hostname is present and equals the *base* file's hostname — whether
+     hostnames share any name with the *base* file's — whether
      inherited from an overlay with no `[ingress]` at all, or set explicitly
-     to the same string — resolution fails right here: an environment must
-     override the hostname to something else or clear it with
+     to the same string, and whether it is the primary or a secondary name of
+     a list — resolution fails right here: an environment must override the
+     whole value with other names or clear it with
      `hostname = ""`. Without this check, the environment's first successful
      deploy would re-route the production hostname to the environment's own
      host port.
@@ -251,10 +252,12 @@ sequenceDiagram
    environment — for example a registry row seeded by a version that
    predates this validation, not something a current CLI can produce on
    either side by accident. Right after that, for an environment deploy that
-   carries a hostname, the agent looks up the registered *base* project (by
-   `environment.base`, not the derived key) and answers 409 if its hostname
-   matches — the same production-key protection as step 4's resolve-time
-   check, but covering a stale or hand-crafted CLI that skips it.
+   carries hostnames, the agent looks up the registered *base* project (by
+   `environment.base`, not the derived key) and answers 409 if they share
+   a name — the same production-key protection as step 4's resolve-time
+   check, but covering a stale or hand-crafted CLI that skips it. For every
+   deploy, base or environment, a name held by any other key is a 409 too
+   (see `flows/ingress.md`).
 10. From here the deploy pipeline (`flows/deploy.md`) runs unchanged through
    fetch, build, start, health, and the optional route stage. Right after
    that point — whether or not a hostname triggered an actual route — an
@@ -392,14 +395,15 @@ sequenceDiagram
   branches collide on one key; *not* keyed on `--vars`, which would both miss
   a `${git.*}` branch and nag about a deliberately shared stand), the merge
   (`apply_overlay`), key derivation
-  (`derive_key`), the base-hostname-hijack check (merged hostname vs. the
+  (`derive_key`), the base-hostname-hijack check (merged hostnames vs. the
   base file's, captured before the merge), and the
   `resolve`/`resolve_from`/`render_resolved` entry points that
   `rpi deploy`, `rpi config show`, `rpi command`, and
   `rpi secrets push/send/ls/diff` and `rpi secrets group ls/rm` all call.
 - `crates/bin/src/cli/rpitoml.rs` — `from_value`/`validate_common`, the typed
   validation every substituted document is re-run through, including
-  `validate_hostname` (RFC-1123-style: length, labels, charset) on both the
+  the hostname rule from `crates/domain/src/hostname.rs` (RFC-1123-style:
+  length, labels, charset, no duplicates) on both the
   base file and the merged overlay result, so a raw branch name substituted
   into `[ingress].hostname` is caught post-substitution.
 - `crates/domain/src/runtimevars.rs` — `rpi_vars`, the single definition of
@@ -425,7 +429,8 @@ sequenceDiagram
   deploys, the base/env/slug/key-match checks for environment deploys), the
   post-lookup kind-mismatch 409, and — once `config.environment` is set —
   the base-project hostname-collision 409 (looks up `environment.base` in
-  the registry and compares hostnames); the `/v1/environments` routes
+  the registry and compares hostnames), then the 409 for a name any other key
+  holds; the `/v1/environments` routes
   (`list_environments_handler`, `destroy_environment_handler`,
   `reset_environment_handler`).
 - `crates/bin/src/cli/commands.rs` — the CLI side of everything that

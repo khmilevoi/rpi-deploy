@@ -12,6 +12,7 @@ use crate::entities::{
     ServiceState, ServiceStats, StageEvent, StatsReport,
 };
 use crate::error::DomainError;
+use crate::hostname::HostnameClaim;
 use crate::secretgroup::{GroupHead, GroupRef, GroupSummary, SecretGroup};
 
 /// Receiver for line-by-line deployment logs + terminal event.
@@ -127,7 +128,9 @@ pub trait HostNetwork: Send + Sync {
 #[async_trait]
 pub trait ProjectRepository: Send + Sync {
     /// Creates a project (with host port allocation) or updates the config,
-    /// preserving the already-allocated host port.
+    /// preserving the already-allocated host port. Claims the declared
+    /// hostnames in the same transaction; `Conflict` when another key holds
+    /// one, in which case nothing is written.
     async fn upsert(&self, config: &ProjectConfig) -> Result<Project, DomainError>;
     async fn get(&self, name: &str) -> Result<Option<Project>, DomainError>;
     async fn list(&self) -> Result<Vec<Project>, DomainError>;
@@ -146,6 +149,23 @@ pub trait ProjectRepository: Send + Sync {
         commit_sha: Option<&'a str>,
     ) -> Result<(), DomainError>;
     async fn set_on_create_done(&self, name: &str, done: bool) -> Result<(), DomainError>;
+    /// Every hostname the key holds: the declared ones (claimed by `upsert`)
+    /// plus dropped ones whose route is not cleaned up yet.
+    async fn hostname_claims(&self, name: &str) -> Result<Vec<HostnameClaim>, DomainError>;
+    /// The first of `hostnames` held by a key other than `name`, as
+    /// `(hostname, holder)`. `upsert` enforces the same rule atomically.
+    async fn hostname_conflict(
+        &self,
+        name: &str,
+        hostnames: &[String],
+    ) -> Result<Option<(String, String)>, DomainError>;
+    /// Records a finished route stage: marks claims routed, drops released ones.
+    async fn settle_hostnames(
+        &self,
+        name: &str,
+        routed: &[String],
+        released: &[String],
+    ) -> Result<(), DomainError>;
 }
 
 /// Deployment history (§6, §18).
@@ -261,8 +281,8 @@ pub enum SourceAccess {
     Denied { pubkey: String, error: String },
 }
 
-/// Result of an ingress upsert: `Applied` when the edge is (or already was)
-/// routing the hostname, `Skipped` when a disabled backend did nothing and
+/// Result of an ingress sync: `Applied` when the edge is (or already was)
+/// routing the hostnames, `Skipped` when a disabled backend did nothing and
 /// routing remains manual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngressOutcome {
@@ -270,17 +290,42 @@ pub enum IngressOutcome {
     Skipped,
 }
 
-/// Routes hostname -> 127.0.0.1:host_port on the edge (§6, §11).
+/// Everything the edge should know about one deploy key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutePlan {
+    /// Declared names, primary first.
+    pub hostnames: Vec<HostnameClaim>,
+    /// Names the key still holds but no longer declares.
+    pub dropped: Vec<HostnameClaim>,
+    pub host_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReport {
+    pub outcome: IngressOutcome,
+    /// Dropped names whose cleanup is complete: their claims can go.
+    pub released: Vec<String>,
+    /// Cleanup problems that must not fail a deploy which is already live.
+    pub warnings: Vec<String>,
+}
+
+/// Routes hostnames -> 127.0.0.1:host_port on the edge (§6, §11).
 #[cfg_attr(feature = "mocks", automock)]
 #[async_trait]
 pub trait Ingress: Send + Sync {
-    async fn upsert(
+    /// Preflight for names this key has never routed: fails when something
+    /// outside the registry already uses one of them. Changes nothing.
+    async fn check(&self, hostnames: &[String], host_port: u16) -> Result<(), DomainError>;
+    /// Brings the edge in line with the plan in one step.
+    async fn sync(&self, plan: RoutePlan, log: Arc<dyn LogSink>)
+        -> Result<SyncReport, DomainError>;
+    /// Removes the routes of every given claim; fails if any could not be.
+    async fn remove(
         &self,
-        hostname: &str,
+        claims: &[HostnameClaim],
         host_port: u16,
         log: Arc<dyn LogSink>,
-    ) -> Result<IngressOutcome, DomainError>;
-    async fn remove(&self, hostname: &str, log: Arc<dyn LogSink>) -> Result<(), DomainError>;
+    ) -> Result<(), DomainError>;
 }
 
 /// Locally-managed tunnel credentials (no cert.pem, no `cloudflared tunnel login`).
@@ -294,6 +339,32 @@ pub struct TunnelCreds {
     pub tunnel_secret: String,
 }
 
+/// An address record (A, AAAA or CNAME) in the DNS zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsRecord {
+    pub id: String,
+    pub kind: String,
+    pub content: String,
+}
+
+impl DnsRecord {
+    pub fn points_at(&self, tunnel_id: &str) -> bool {
+        self.kind == "CNAME"
+            && self
+                .content
+                .eq_ignore_ascii_case(&format!("{tunnel_id}.cfargotunnel.com"))
+    }
+
+    /// A CNAME to a Cloudflare tunnel, whichever one.
+    pub fn is_tunnel(&self) -> bool {
+        self.kind == "CNAME"
+            && self
+                .content
+                .to_ascii_lowercase()
+                .ends_with(".cfargotunnel.com")
+    }
+}
+
 /// Cloudflare REST API: tunnel create/adopt + DNS CNAME writes (§6, §11).
 #[cfg_attr(feature = "mocks", automock)]
 #[async_trait]
@@ -301,15 +372,30 @@ pub trait CloudflareApi: Send + Sync {
     async fn zone_id(&self, zone: &str) -> Result<String, DomainError>;
     /// Adopt an existing tunnel by name, else create it. Returns creds.
     async fn find_or_create_tunnel(&self, name: &str) -> Result<TunnelCreds, DomainError>;
-    /// Upsert a proxied CNAME <name> -> <tunnel_id>.cfargotunnel.com.
+    /// The address record currently occupying <name>, if any.
+    async fn find_dns_record(
+        &self,
+        zone: &str,
+        name: &str,
+    ) -> Result<Option<DnsRecord>, DomainError>;
+    /// Upsert a proxied CNAME <name> -> <tunnel_id>.cfargotunnel.com. Fails
+    /// with `Conflict` when the name holds a record that is not this tunnel's;
+    /// `allow_retarget` accepts a CNAME to another tunnel (recreated tunnel).
     async fn put_tunnel_cname(
         &self,
         zone: &str,
         name: &str,
         tunnel_id: &str,
+        allow_retarget: bool,
     ) -> Result<(), DomainError>;
-    /// Delete the proxied CNAME for <name> if it exists. Absent record is Ok.
-    async fn delete_tunnel_cname(&self, zone: &str, name: &str) -> Result<(), DomainError>;
+    /// Delete the CNAME for <name> if it points at this tunnel. Returns false
+    /// when a record exists but is somebody else's; absent is `true`.
+    async fn delete_tunnel_cname(
+        &self,
+        zone: &str,
+        name: &str,
+        tunnel_id: &str,
+    ) -> Result<bool, DomainError>;
 }
 
 #[cfg_attr(feature = "mocks", automock)]
