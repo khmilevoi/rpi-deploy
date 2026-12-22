@@ -395,7 +395,7 @@ backup = "sh -c 'tar -C $${HOME} -czf /b.tgz .'" # $${ is a literal ${, left for
   hostname = "board-dev${WIDGET}.example.com"
   ```
 
-  Several lists in one hostname produce every combination, and each result gets its own DNS record. Entries are literal strings, and `--vars` cannot override a list. Requires a CLI newer than 0.28.0; the agent needs only what an explicit hostname list needs. `rpi config show` prints the expanded names.
+  Several lists in one hostname produce every combination, and each result gets its own DNS record. Entries are literal strings, and `--vars` cannot override a list. Requires a CLI and an agent `>= 0.28.0`, like any hostname list. `rpi config show` prints the expanded names.
 - `RPI_*` — **runtime variables**, injected by the agent into every container and into `rpi command`'s exec: `RPI_PROJECT`, `RPI_PROJECT_BASE`, `RPI_ENV`, `RPI_ENV_SLUG`, `RPI_BRANCH_NAME`, `RPI_HOSTNAME`, `RPI_HOST_PORT`, `RPI_COMMIT_SHA`. They exist only at runtime — writing `${RPI_...}` in `rpi.toml` is an error — but `${RPI_*}` interpolates in your own `docker-compose.yml`. `rpi config show` prints them as a `[runtime]` preview. Needs an agent `>= 0.27.0`; an older one still deploys, it just injects nothing.
 
 `${...}` is not allowed in `[project].name` (the project key must stay static). `source.branch` is resolved first, `${env.slug}` derives from the result, then every other field is resolved; substituted values are validated afterwards, which is why a raw branch name in `ingress.hostname` fails the DNS check and `${env.slug}` exists.

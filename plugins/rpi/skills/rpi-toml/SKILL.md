@@ -176,9 +176,9 @@ hostname = "board${WIDGET}.example.com"       # board.example.com, board-medicat
   with the base file's lists, and sharing any of them is rejected.
 - Same name rules as user variables. Entries are non-duplicate literal strings
   (no `${...}`), the list is not empty, and `--vars` cannot override it.
-- Requires a CLI newer than 0.28.0 (an older one fails with "unknown
-  variable"). The agent receives the expanded names, so it needs only
-  `multi-hostname`. `rpi config show` prints them.
+- Requires a CLI `>= 0.28.0` (an older one fails with "unknown variable"). The
+  agent receives the expanded names, so it needs only `multi-hostname`.
+  `rpi config show` prints them.
 
 **Resolver inputs (`${ns.field}`).** Exactly five, in exactly two namespaces:
 
