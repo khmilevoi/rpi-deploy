@@ -332,6 +332,7 @@ For a worker, bot, or internal service that needs no public HTTP ingress, simply
 - A name belongs to one project or environment at a time. The deploy fails, before building anything, if another one holds it, if a DNS record that does not point at this tunnel exists, or if a hand-written `config.yml` rule routes it elsewhere — delete that rule first.
 - Wildcards are not supported. Cloudflare's free Universal SSL covers only one level below the zone, so prefer `app-admin.example.com` to `admin.app.example.com`.
 - Lists require a CLI and an agent `>= 0.28.0` (the `multi-hostname` capability).
+- Upgrading from an older version: see [the migration note](docs/migration-hostname-ownership.md).
 
 Field notes:
 
