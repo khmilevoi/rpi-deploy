@@ -189,6 +189,8 @@ async fn create_deployment(
         pi_domain::secretgroup::validate_group_name(group)
             .map_err(|e| ApiError(DomainError::Invalid(e)))?;
     }
+    config.hostnames = pi_domain::hostname::normalize_hostnames(&config.hostnames)
+        .map_err(|e| ApiError(DomainError::Invalid(e)))?;
     let env_meta: Option<EnvironmentMeta> = req.environment.map(Into::into);
     match &env_meta {
         Some(env) => {
@@ -257,14 +259,35 @@ async fn create_deployment(
     // hostname, but a stale or hand-crafted CLI could still send one. Reject
     // it here too, so the agent never routes an environment's host port
     // under the production hostname.
-    if let (Some(env), Some(hostname)) = (&config.environment, &config.hostname) {
+    if let Some(env) = config
+        .environment
+        .as_ref()
+        .filter(|_| !config.hostnames.is_empty())
+    {
         if let Some(base_project) = state.projects.get(&env.base).await.map_err(ApiError)? {
-            if base_project.config.hostname.as_deref() == Some(hostname.as_str()) {
+            let shared =
+                pi_domain::hostname::overlap(&config.hostnames, &base_project.config.hostnames);
+            if !shared.is_empty() {
                 return Err(ApiError(DomainError::Conflict(format!(
-                    "environment hostname '{hostname}' equals the hostname of base project '{}'",
+                    "environment hostname '{}' equals the hostname of base project '{}'",
+                    shared.join("', '"),
                     env.base
                 ))));
             }
+        }
+    }
+    // Any other holder. Only an early answer: the registry repeats the check
+    // atomically when the deploy starts, since this one can race.
+    if !config.hostnames.is_empty() {
+        if let Some((hostname, holder)) = state
+            .projects
+            .hostname_conflict(&config.name, &config.hostnames)
+            .await
+            .map_err(ApiError)?
+        {
+            return Err(ApiError(DomainError::Conflict(
+                pi_domain::hostname::held_by(&hostname, &holder),
+            )));
         }
     }
 
@@ -1468,7 +1491,7 @@ mod tests {
                 compose_path: "docker-compose.yml".into(),
                 service: "web".into(),
                 container_port: 3000,
-                hostname: None,
+                hostnames: Vec::new(),
                 expose: ExposeMode::default(),
                 healthcheck: HealthcheckConfig::default(),
                 timeouts: StageTimeoutOverrides::default(),
@@ -1623,7 +1646,7 @@ mod tests {
         // The base project is registered with the same hostname the
         // environment deploy is trying to use.
         let mut base_project = project_with_environment("myapp", None);
-        base_project.config.hostname = Some("app.example.com".into());
+        base_project.config.hostnames = vec!["main.example.com".into(), "app.example.com".into()];
         projects
             .expect_get()
             .withf(|n| n == "myapp")
@@ -1637,6 +1660,44 @@ mod tests {
         let msg = json["error"].as_str().unwrap();
         assert!(msg.contains("hostname"), "got: {msg}");
         assert!(msg.contains("myapp"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn hostname_held_by_another_project_is_conflict_naming_the_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut projects = MockProjectRepository::new();
+        projects.expect_get().returning(|_| Ok(None));
+        projects
+            .expect_hostname_conflict()
+            .withf(|name, hosts| {
+                name == "myapp--test" && hosts == ["t.example.com", "extra.example.com"]
+            })
+            .returning(|_, _| Ok(Some(("extra.example.com".into(), "other".into()))));
+        let app = router(state_with_projects(dir.path(), Arc::new(projects)));
+
+        let mut body = deploy_body_with_environment("myapp--test", "test", "myapp", None);
+        body["project"]["hostname"] = serde_json::json!("t.example.com");
+        body["project"]["hostnames"] = serde_json::json!(["T.example.com", "extra.example.com"]);
+        let (status, json) = request(app, post_json("/v1/deployments", &body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        let msg = json["error"].as_str().unwrap();
+        assert!(
+            msg.contains("extra.example.com") && msg.contains("'other'"),
+            "got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_hostname_in_the_list_is_rejected_agent_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state_with_projects(
+            dir.path(),
+            Arc::new(MockProjectRepository::new()),
+        ));
+        let mut body = deploy_body_with_environment("myapp--test", "test", "myapp", None);
+        body["project"]["hostnames"] = serde_json::json!(["t.example.com", "*.example.com"]);
+        let (status, json) = request(app, post_json("/v1/deployments", &body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     }
 
     #[tokio::test]

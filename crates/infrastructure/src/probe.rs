@@ -320,7 +320,7 @@ impl SystemProbe for HostSystemProbe {
             if let Ok(projects) = self.projects.list().await {
                 let hostnames: Vec<String> = projects
                     .iter()
-                    .filter_map(|p| p.config.hostname.clone())
+                    .flat_map(|p| p.config.hostnames.clone())
                     .collect();
                 if !hostnames.is_empty() {
                     checks.push(DiagnosticCheck {
@@ -376,7 +376,7 @@ impl SystemProbe for HostSystemProbe {
                         if let Ok(projects) = self.projects.list().await {
                             let missing: Vec<String> = projects
                                 .iter()
-                                .filter_map(|p| p.config.hostname.clone())
+                                .flat_map(|p| p.config.hostnames.clone())
                                 .filter(|h| !routed.contains(h))
                                 .collect();
                             if !missing.is_empty() {
@@ -396,6 +396,37 @@ impl SystemProbe for HostSystemProbe {
                         }
                     }
                 }
+            }
+        }
+
+        // (c) dropped hostnames whose rule or DNS record is still to be removed.
+        if let Ok(projects) = self.projects.list().await {
+            let mut leftovers = Vec::new();
+            for p in &projects {
+                for claim in self
+                    .projects
+                    .hostname_claims(&p.config.name)
+                    .await
+                    .unwrap_or_default()
+                {
+                    if !p.config.hostnames.contains(&claim.hostname) {
+                        leftovers.push(format!("{} ({})", claim.hostname, p.config.name));
+                    }
+                }
+            }
+            if !leftovers.is_empty() {
+                checks.push(DiagnosticCheck {
+                    name: "ingress cleanup".into(),
+                    passed: false,
+                    detail: format!(
+                        "hostname(s) no longer declared but not cleaned up yet: {}",
+                        leftovers.join(", ")
+                    ),
+                    hint: Some(
+                        "deploy the project(s) again to retry removing the route and DNS record"
+                            .into(),
+                    ),
+                });
             }
         }
 
@@ -468,7 +499,7 @@ mod tests {
                 compose_path: "docker-compose.yml".into(),
                 service: "web".into(),
                 container_port: 80,
-                hostname: hostname.map(String::from),
+                hostnames: hostname.map(String::from).into_iter().collect(),
                 expose: ExposeMode::default(),
                 healthcheck: HealthcheckConfig::default(),
                 timeouts: StageTimeoutOverrides::default(),
@@ -487,7 +518,8 @@ mod tests {
 
     fn probe(ingress_active: bool, projects: Vec<Project>) -> Arc<HostSystemProbe> {
         let mut repo = MockProjectRepository::new();
-        repo.expect_list().return_once(move || Ok(projects));
+        repo.expect_list().returning(move || Ok(projects.clone()));
+        repo.expect_hostname_claims().returning(|_| Ok(vec![]));
         let mut disk = MockDiskProbe::new();
         disk.expect_used_percent().returning(|| Ok(10));
         HostSystemProbe::new(
@@ -536,6 +568,7 @@ mod tests {
     ) -> Arc<HostSystemProbe> {
         let mut repo = MockProjectRepository::new();
         repo.expect_list().returning(move || Ok(projects.clone()));
+        repo.expect_hostname_claims().returning(|_| Ok(vec![]));
         let mut disk = MockDiskProbe::new();
         disk.expect_used_percent().returning(|| Ok(10));
         HostSystemProbe::new(
@@ -638,6 +671,47 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("sudo rpi agent setup --with-cloudflared"));
+    }
+
+    #[tokio::test]
+    async fn every_hostname_and_every_uncleaned_leftover_is_reported() {
+        let mut app = project(Some("a.example.com"));
+        app.config.hostnames.push("b.example.com".into());
+        let mut repo = MockProjectRepository::new();
+        repo.expect_list().returning(move || Ok(vec![app.clone()]));
+        repo.expect_hostname_claims().returning(|_| {
+            Ok(["a.example.com", "gone.example.com"]
+                .map(|h| pi_domain::hostname::HostnameClaim {
+                    hostname: h.into(),
+                    routed: true,
+                })
+                .to_vec())
+        });
+        let mut disk = MockDiskProbe::new();
+        disk.expect_used_percent().returning(|| Ok(10));
+        let report = HostSystemProbe::new(
+            Arc::new(FakeRunner),
+            Arc::new(disk),
+            Arc::new(repo),
+            "0.0.0".into(),
+            "/var/lib/rpi".into(),
+            85,
+            false,
+            false,
+            None,
+            0,
+        )
+        .diagnostics()
+        .await;
+        let detail = |name: &str| {
+            let check = report.checks.iter().find(|c| c.name == name).unwrap();
+            assert!(!check.passed);
+            check.detail.clone()
+        };
+        assert!(detail("ingress routing").contains("a.example.com, b.example.com"));
+        let cleanup = detail("ingress cleanup");
+        assert!(cleanup.contains("gone.example.com (app)"), "{cleanup}");
+        assert!(!cleanup.contains("a.example.com"), "{cleanup}");
     }
 
     #[tokio::test]

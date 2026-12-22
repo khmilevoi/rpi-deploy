@@ -11,7 +11,9 @@ use pi_domain::secretgroup::GroupRef;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoveReport {
     pub project: String,
-    pub hostname: Option<String>,
+    /// Every name whose route was removed, including leftovers of an earlier
+    /// hostname list.
+    pub hostnames: Vec<String>,
     pub volumes_removed: bool,
 }
 
@@ -81,8 +83,11 @@ impl RemoveProject {
                 .down(&stack, remove_volumes, Arc::clone(&log))
                 .await?;
         }
-        if let Some(hostname) = &existing.config.hostname {
-            self.ingress.remove(hostname, Arc::clone(&log)).await?;
+        let claims = self.projects.hostname_claims(project).await?;
+        if !claims.is_empty() {
+            self.ingress
+                .remove(&claims, existing.host_port, Arc::clone(&log))
+                .await?;
         }
         self.source.cleanup(project).await?;
         self.secrets.remove(&GroupRef::key(project)).await?;
@@ -98,7 +103,7 @@ impl RemoveProject {
 
         Ok(RemoveReport {
             project: project.to_string(),
-            hostname: existing.config.hostname,
+            hostnames: claims.into_iter().map(|c| c.hostname).collect(),
             volumes_removed: remove_volumes,
         })
     }
@@ -133,7 +138,7 @@ mod tests {
                 compose_path: "docker-compose.yml".into(),
                 service: "web".into(),
                 container_port: 3000,
-                hostname: None,
+                hostnames: Vec::new(),
                 expose: Default::default(),
                 healthcheck: Default::default(),
                 timeouts: Default::default(),
@@ -151,7 +156,7 @@ mod tests {
     }
 
     /// `RemoveProject::execute` wired with the given `secrets` store and
-    /// permissive mocks for every other dependency — `hostname: None` keeps
+    /// permissive mocks for every other dependency — no hostname claims keep
     /// ingress untouched and the workdir points at a directory with no
     /// compose file, so the container-runtime step is skipped too. Only the
     /// secrets-store expectations set by the caller are asserted.
@@ -167,6 +172,7 @@ mod tests {
             .expect_get()
             .returning(move |_| Ok(Some(get_proj.clone())));
         projects.expect_remove().times(1).returning(|_| Ok(()));
+        projects.expect_hostname_claims().returning(|_| Ok(vec![]));
         let projects: Arc<dyn ProjectRepository> = Arc::new(projects);
 
         let mut history = MockDeploymentHistory::new();

@@ -74,6 +74,7 @@ sha=$(awk '/^fetched /{print $2; exit}' "$ARTIFACTS/deploy-env.log")
 
 run_capture ls.log rpi ls "${CONNECT[@]}"
 assert_log ls.log 'e2e-fixture--branch--feature-login'
+assert_log ls.log 'feature-login.runtime-vars.e2e.invalid (+1)'
 
 # Ingress service. Every variable the environment adds is here, and SEEN now
 # reads feature/login: the project's compose file was interpolated from the

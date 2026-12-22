@@ -28,6 +28,7 @@ fn gate_deploy_features(
     compat: &crate::compat::CompatSession,
     env_selected: bool,
     secret_groups: &[String],
+    hostnames: &[String],
 ) -> anyhow::Result<()> {
     if env_selected {
         compat.gate(crate::compat::Feature::Environments)?;
@@ -35,7 +36,21 @@ fn gate_deploy_features(
     if !secret_groups.is_empty() {
         compat.gate(crate::compat::Feature::SecretGroups)?;
     }
+    // Same trap: an older agent reads `hostname` alone and silently leaves
+    // every other name unrouted. One name needs nothing new.
+    if hostnames.len() > 1 {
+        compat.gate(crate::compat::Feature::MultiHostname)?;
+    }
     Ok(())
+}
+
+/// `rpi ls` cell: the primary hostname plus how many more there are.
+fn hostname_cell(hostnames: &[String]) -> String {
+    match hostnames {
+        [] => "-".into(),
+        [only] => only.clone(),
+        [primary, rest @ ..] => format!("{primary} (+{})", rest.len()),
+    }
 }
 
 pub async fn deploy(
@@ -62,7 +77,12 @@ pub async fn deploy(
         compat.agent_api()
     ));
 
-    gate_deploy_features(&compat, env_selection.is_some(), &project.secret_groups)?;
+    gate_deploy_features(
+        &compat,
+        env_selection.is_some(),
+        &project.secret_groups,
+        &project.hostnames,
+    )?;
 
     // Degradable: an old agent still deploys, it just injects no RPI_*.
     // A hard gate would break working deploys over a dependency the
@@ -125,7 +145,8 @@ pub async fn deploy(
         .await?;
     let elapsed = started.elapsed();
     let name = &rpitoml.project.name;
-    let url = rpitoml.ingress.hostname.as_deref();
+    let hostnames = rpitoml.ingress.hostnames();
+    let url = hostnames.first().map(String::as_str);
     let services = pipeline.services();
     match status.as_str() {
         "success" => pipeline.finish_ok(&output::deploy_stamp(
@@ -956,7 +977,10 @@ pub async fn ls(connect: ConnectOpts) -> anyhow::Result<()> {
         table.add_row(vec![
             output::cell(p.name),
             output::cell(p.branch),
-            output::cell(p.hostname.unwrap_or_else(|| "-".into())),
+            output::cell(hostname_cell(&crate::proto::all_hostnames(
+                p.hostname,
+                p.hostnames,
+            ))),
             output::cell(p.host_port.to_string()),
             output::cell(expose),
             output::cell_sem(services, services_sem),
@@ -1193,10 +1217,12 @@ pub async fn rm(
             " (volumes kept)"
         }
     ));
-    if let Some(hostname) = resp.hostname {
+    let hostnames = crate::proto::all_hostnames(resp.hostname, resp.hostnames);
+    if !hostnames.is_empty() {
         output::note(format!(
-            "if the agent has Cloudflare ingress enabled, the DNS record for {hostname} was removed; \
-             otherwise delete it manually in the Cloudflare dashboard"
+            "if the agent has Cloudflare ingress enabled, the DNS record for {} was removed; \
+             otherwise delete it manually in the Cloudflare dashboard",
+            hostnames.join(", ")
         ));
     }
     Ok(())
@@ -1490,7 +1516,7 @@ pub fn render_runtime_preview(r: &crate::cli::overlay::Resolved) -> String {
         None => put("RPI_PROJECT_BASE", &r.rpitoml.project.name),
     }
     put("RPI_BRANCH_NAME", &r.rpitoml.source.branch);
-    if let Some(hostname) = &r.rpitoml.ingress.hostname {
+    if let Some(hostname) = r.rpitoml.ingress.hostnames().first() {
         put("RPI_HOSTNAME", hostname);
     }
     put("RPI_HOST_PORT", "<assigned by agent>");
@@ -1567,7 +1593,7 @@ mod tests {
     #[test]
     fn deploy_gates_secret_groups_only_when_the_config_declares_some() {
         let old = session("0.26.0", &["secrets", "environments"]);
-        let err = gate_deploy_features(&old, false, &["shared".to_string()])
+        let err = gate_deploy_features(&old, false, &["shared".to_string()], &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("secret groups"), "{err}");
@@ -1575,18 +1601,38 @@ mod tests {
         assert!(err.contains("update the agent on the Pi"), "{err}");
 
         assert!(
-            gate_deploy_features(&old, false, &[]).is_ok(),
+            gate_deploy_features(&old, false, &[], &[]).is_ok(),
             "a project that declares no groups must keep deploying to an old agent"
         );
     }
 
     #[test]
+    fn deploy_gates_only_configs_with_several_hostnames() {
+        let old = session("0.27.0", &["secrets", "environments", "secret-groups"]);
+        let names = ["a.x".to_string(), "b.x".to_string()];
+        assert!(gate_deploy_features(&old, false, &[], &names[..1]).is_ok());
+        let err = gate_deploy_features(&old, false, &[], &names)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("multiple hostnames"), "{err}");
+        assert!(err.contains(">= 0.28.0"), "{err}");
+    }
+
+    #[test]
+    fn ls_shows_the_primary_name_and_a_count() {
+        let names = ["a.x".to_string(), "b.x".to_string(), "c.x".to_string()];
+        assert_eq!(hostname_cell(&[]), "-");
+        assert_eq!(hostname_cell(&names[..1]), "a.x");
+        assert_eq!(hostname_cell(&names), "a.x (+2)");
+    }
+
+    #[test]
     fn deploy_still_gates_environments_and_passes_on_a_current_agent() {
         let old = session("0.23.0", &["secrets"]);
-        assert!(gate_deploy_features(&old, true, &[]).is_err());
+        assert!(gate_deploy_features(&old, true, &[], &[]).is_err());
 
         let current = session("0.27.0", &["secrets", "environments", "secret-groups"]);
-        assert!(gate_deploy_features(&current, true, &["shared".to_string()]).is_ok());
+        assert!(gate_deploy_features(&current, true, &["shared".to_string()], &[]).is_ok());
     }
 
     /// One rule and one message wherever a group name comes off the command

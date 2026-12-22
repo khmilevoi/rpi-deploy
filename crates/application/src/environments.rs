@@ -276,7 +276,7 @@ mod tests {
                 compose_path: "docker-compose.yml".into(),
                 service: "web".into(),
                 container_port: 3000,
-                hostname: Some("app.example.com".into()),
+                hostnames: vec!["app.example.com".into()],
                 expose: Default::default(),
                 healthcheck: Default::default(),
                 timeouts: Default::default(),
@@ -404,6 +404,15 @@ mod tests {
             .times(2)
             .returning(move |_| Ok(Some(get_proj.clone())));
         projects.expect_remove().times(1).returning(|_| Ok(()));
+        // One declared name plus a leftover of an earlier list: both go.
+        projects.expect_hostname_claims().returning(|_| {
+            Ok(["app.example.com", "dropped.example.com"]
+                .map(|h| pi_domain::hostname::HostnameClaim {
+                    hostname: h.into(),
+                    routed: true,
+                })
+                .to_vec())
+        });
         let projects: Arc<dyn ProjectRepository> = Arc::new(projects);
 
         let mut history = MockDeploymentHistory::new();
@@ -425,9 +434,14 @@ mod tests {
         let mut ingress = MockIngress::new();
         ingress
             .expect_remove()
-            .withf(|hostname, _| hostname == "app.example.com")
+            .withf(|claims, _, _| {
+                claims
+                    .iter()
+                    .map(|c| c.hostname.as_str())
+                    .eq(["app.example.com", "dropped.example.com"])
+            })
             .times(1)
-            .returning(|_, _| Ok(()));
+            .returning(|_, _, _| Ok(()));
         let ingress: Arc<dyn pi_domain::contracts::Ingress> = Arc::new(ingress);
 
         let mut source = MockSource::new();
@@ -594,7 +608,7 @@ mod tests {
                 compose_path: "docker-compose.yml".into(),
                 service: "web".into(),
                 container_port: 3000,
-                hostname: None,
+                hostnames: Vec::new(),
                 expose: Default::default(),
                 healthcheck: Default::default(),
                 timeouts: Default::default(),
@@ -658,6 +672,7 @@ mod tests {
             "myapp--d" => Ok(Some(get_d.clone())),
             other => panic!("unexpected get({other}) - only expired envs should be fetched"),
         });
+        projects.expect_hostname_claims().returning(|_| Ok(vec![]));
         projects.expect_remove().times(2).returning(|_| Ok(()));
         let projects: Arc<dyn ProjectRepository> = Arc::new(projects);
 
@@ -785,6 +800,7 @@ mod tests {
             other => panic!("unexpected get({other})"),
         });
         // Only key2's teardown reaches the final registry removal.
+        projects.expect_hostname_claims().returning(|_| Ok(vec![]));
         projects.expect_remove().times(1).returning(|_| Ok(()));
         let projects: Arc<dyn ProjectRepository> = Arc::new(projects);
 

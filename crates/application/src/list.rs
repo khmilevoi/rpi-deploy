@@ -11,7 +11,7 @@ pub struct ProjectView {
     pub name: String,
     pub repo: String,
     pub branch: String,
-    pub hostname: Option<String>,
+    pub hostnames: Vec<String>,
     pub host_port: u16,
     pub expose: ExposeMode,
     /// Detected LAN ip for expose=lan projects (None for private or when
@@ -71,7 +71,7 @@ impl ListProjects {
                 name: project.config.name,
                 repo: project.config.repo,
                 branch: project.config.branch,
-                hostname: project.config.hostname,
+                hostnames: project.config.hostnames,
                 host_port: project.host_port,
                 expose,
                 lan_ip: if expose == ExposeMode::Lan {
@@ -104,7 +104,7 @@ mod tests {
                 compose_path: "docker-compose.yml".into(),
                 service: "web".into(),
                 container_port: 3000,
-                hostname: None,
+                hostnames: Vec::new(),
                 expose: ExposeMode::default(),
                 healthcheck: HealthcheckConfig::default(),
                 timeouts: StageTimeoutOverrides::default(),

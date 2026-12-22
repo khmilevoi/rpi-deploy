@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use base64::Engine as _;
-use pi_domain::contracts::{CloudflareApi, TunnelCreds};
+use pi_domain::contracts::{CloudflareApi, DnsRecord, TunnelCreds};
 use pi_domain::error::DomainError;
 use rand::RngCore;
 
@@ -40,7 +40,12 @@ impl HttpCloudflare {
         HttpCloudflare {
             token,
             account_id,
-            client: reqwest::Client::new(),
+            // The ingress adapter holds a lock across these calls, so one that
+            // never answers must not block every other project's deploy.
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
             base: API.to_string(),
         }
     }
@@ -147,37 +152,32 @@ impl CloudflareApi for HttpCloudflare {
         })
     }
 
+    async fn find_dns_record(
+        &self,
+        zone: &str,
+        name: &str,
+    ) -> Result<Option<DnsRecord>, DomainError> {
+        let zid = self.zone_id(zone).await?;
+        self.address_record(&zid, name).await
+    }
+
     async fn put_tunnel_cname(
         &self,
         zone: &str,
         name: &str,
         tunnel_id: &str,
+        allow_retarget: bool,
     ) -> Result<(), DomainError> {
         let zid = self.zone_id(zone).await?;
         let content = format!("{tunnel_id}.cfargotunnel.com");
-        // find existing record id
-        let existing: serde_json::Value = self
-            .client
-            .get(format!(
-                "{}/zones/{zid}/dns_records?type=CNAME&name={name}",
-                self.base
-            ))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(api_err)?
-            .error_for_status()
-            .map_err(api_err)?
-            .json()
-            .await
-            .map_err(api_err)?;
         let body = serde_json::json!({
             "type": "CNAME", "name": name, "content": content, "proxied": true
         });
-        let req = match existing["result"][0]["id"].as_str() {
-            Some(rid) => self
+        let req = match self.address_record(&zid, name).await? {
+            Some(r) if r.points_at(tunnel_id) || (allow_retarget && r.is_tunnel()) => self
                 .client
-                .put(format!("{}/zones/{zid}/dns_records/{rid}", self.base)),
+                .put(format!("{}/zones/{zid}/dns_records/{}", self.base, r.id)),
+            Some(r) => return Err(foreign_record(name, &r)),
             None => self
                 .client
                 .post(format!("{}/zones/{zid}/dns_records", self.base)),
@@ -192,13 +192,46 @@ impl CloudflareApi for HttpCloudflare {
         Ok(())
     }
 
-    async fn delete_tunnel_cname(&self, zone: &str, name: &str) -> Result<(), DomainError> {
+    async fn delete_tunnel_cname(
+        &self,
+        zone: &str,
+        name: &str,
+        tunnel_id: &str,
+    ) -> Result<bool, DomainError> {
         let zid = self.zone_id(zone).await?;
-        // find existing record id
-        let existing: serde_json::Value = self
+        let Some(record) = self.address_record(&zid, name).await? else {
+            return Ok(true); // already absent
+        };
+        if !record.points_at(tunnel_id) {
+            return Ok(false);
+        }
+        self.client
+            .delete(format!(
+                "{}/zones/{zid}/dns_records/{}",
+                self.base, record.id
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(api_err)?
+            .error_for_status()
+            .map_err(api_err)?;
+        Ok(true)
+    }
+}
+
+impl HttpCloudflare {
+    /// The A, AAAA or CNAME record occupying `name`. Other types (TXT, MX)
+    /// do not route traffic and may coexist, so they are ignored.
+    async fn address_record(
+        &self,
+        zone_id: &str,
+        name: &str,
+    ) -> Result<Option<DnsRecord>, DomainError> {
+        let found: serde_json::Value = self
             .client
             .get(format!(
-                "{}/zones/{zid}/dns_records?type=CNAME&name={name}",
+                "{}/zones/{zone_id}/dns_records?name={name}",
                 self.base
             ))
             .bearer_auth(&self.token)
@@ -210,19 +243,26 @@ impl CloudflareApi for HttpCloudflare {
             .json()
             .await
             .map_err(api_err)?;
-        let Some(rid) = existing["result"][0]["id"].as_str() else {
-            return Ok(()); // already absent
-        };
-        self.client
-            .delete(format!("{}/zones/{zid}/dns_records/{rid}", self.base))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(api_err)?
-            .error_for_status()
-            .map_err(api_err)?;
-        Ok(())
+        let field = |r: &serde_json::Value, key: &str| r[key].as_str().unwrap_or("").to_string();
+        Ok(found["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| matches!(r["type"].as_str(), Some("A" | "AAAA" | "CNAME")))
+            .map(|r| DnsRecord {
+                id: field(r, "id"),
+                kind: field(r, "type"),
+                content: field(r, "content"),
+            }))
     }
+}
+
+/// The one wording for "this name already belongs to somebody else in DNS".
+pub(crate) fn foreign_record(name: &str, record: &DnsRecord) -> DomainError {
+    DomainError::Conflict(format!(
+        "hostname '{name}' already has a DNS record that rpi does not own: {} -> {}; delete it in Cloudflare or use another hostname",
+        record.kind, record.content
+    ))
 }
 
 #[cfg(test)]
@@ -249,5 +289,95 @@ mod tests {
         let s = new_tunnel_secret();
         let raw = base64::engine::general_purpose::STANDARD.decode(s).unwrap();
         assert_eq!(raw.len(), 32);
+    }
+
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Minimal Cloudflare stub: answers the zone lookup and returns `records`
+    /// for any record query, logging the method of every request.
+    async fn stub(records: serde_json::Value) -> (HttpCloudflare, Seen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Seen::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = conn.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line = head.lines().next().unwrap_or("").to_string();
+                let result = if line.contains("/dns_records") {
+                    log.lock()
+                        .unwrap()
+                        .push(line.split(' ').next().unwrap_or("").to_string());
+                    records.clone()
+                } else {
+                    serde_json::json!([{ "id": "zid" }])
+                };
+                let body = serde_json::json!({ "result": result }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = conn.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut cf = HttpCloudflare::new("t".into(), None);
+        cf.base = base;
+        (cf, seen)
+    }
+
+    fn record(kind: &str, content: &str) -> serde_json::Value {
+        serde_json::json!([
+            { "id": "txt", "type": "TXT", "content": "unrelated" },
+            { "id": "rid", "type": kind, "content": content }
+        ])
+    }
+
+    #[tokio::test]
+    async fn put_creates_updates_own_and_refuses_foreign_records() {
+        let (cf, seen) = stub(serde_json::json!([])).await;
+        cf.put_tunnel_cname("x", "a.x", "tid", false).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["GET", "POST"]);
+
+        let (cf, seen) = stub(record("CNAME", "tid.cfargotunnel.com")).await;
+        cf.put_tunnel_cname("x", "a.x", "tid", false).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["GET", "PUT"]);
+
+        for (kind, content) in [("A", "203.0.113.7"), ("CNAME", "site.example.net")] {
+            let (cf, seen) = stub(record(kind, content)).await;
+            // allow_retarget never extends to a record that is not a tunnel
+            let err = cf
+                .put_tunnel_cname("x", "a.x", "tid", true)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, DomainError::Conflict(m) if m.contains(content)),
+                "got: {err}"
+            );
+            assert_eq!(*seen.lock().unwrap(), ["GET"], "nothing written");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_tunnels_record_is_rewritten_only_when_allowed() {
+        let (cf, _) = stub(record("CNAME", "old.cfargotunnel.com")).await;
+        assert!(cf.put_tunnel_cname("x", "a.x", "tid", false).await.is_err());
+        cf.put_tunnel_cname("x", "a.x", "tid", true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_touches_only_this_tunnels_record() {
+        let (cf, seen) = stub(record("CNAME", "tid.cfargotunnel.com")).await;
+        assert!(cf.delete_tunnel_cname("x", "a.x", "tid").await.unwrap());
+        assert_eq!(*seen.lock().unwrap(), ["GET", "DELETE"]);
+
+        let (cf, seen) = stub(record("CNAME", "other.cfargotunnel.com")).await;
+        assert!(!cf.delete_tunnel_cname("x", "a.x", "tid").await.unwrap());
+        assert_eq!(*seen.lock().unwrap(), ["GET"]);
+
+        let (cf, _) = stub(serde_json::json!([])).await;
+        assert!(cf.delete_tunnel_cname("x", "a.x", "tid").await.unwrap());
     }
 }

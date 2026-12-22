@@ -69,10 +69,68 @@ fn default_compose() -> String {
     "docker-compose.yml".into()
 }
 
+/// `[ingress].hostname`: one name, or a list whose first entry is the primary
+/// one. A union under the existing key rather than a second key, because the
+/// base-file parser of released CLIs ignores unknown keys: an old CLI would
+/// deploy the primary name alone and the agent would drop the others. It
+/// cannot parse a list, so it stops before contacting the agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum HostnameField {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl HostnameField {
+    fn as_slice(&self) -> &[String] {
+        match self {
+            HostnameField::One(name) => std::slice::from_ref(name),
+            HostnameField::Many(names) => names,
+        }
+    }
+
+    /// `""` or `[]`: how an overlay clears the base value.
+    pub fn is_reset(&self) -> bool {
+        match self {
+            HostnameField::One(name) => name.is_empty(),
+            HostnameField::Many(names) => names.is_empty(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HostnameField {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = HostnameField;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a hostname or a list of hostnames")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<HostnameField, E> {
+                Ok(HostnameField::One(v.to_string()))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<HostnameField, A::Error> {
+                let mut names = Vec::new();
+                while let Some(name) = seq.next_element()? {
+                    names.push(name);
+                }
+                Ok(HostnameField::Many(names))
+            }
+        }
+        de.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct IngressSection {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
+    pub hostname: Option<HostnameField>,
     pub service: String,
     pub port: u16,
     /// `expose = "lan"` binds `0.0.0.0` (all interfaces), not just the LAN.
@@ -83,6 +141,18 @@ pub struct IngressSection {
     /// firewall/router. Defaults to `"private"` (127.0.0.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expose: Option<String>,
+}
+
+impl IngressSection {
+    /// Declared names, lower-cased, primary first. Meaningful once
+    /// `validate_common` has accepted the section.
+    pub fn hostnames(&self) -> Vec<String> {
+        self.hostname
+            .iter()
+            .flat_map(HostnameField::as_slice)
+            .map(|h| h.to_ascii_lowercase())
+            .collect()
+    }
 }
 
 /// [timeouts] in rpi.toml — per-project stage overrides (§12, §8.1).
@@ -203,32 +273,6 @@ fn command_spec(name: &str, value: &CommandValue) -> anyhow::Result<CommandSpec>
     Ok(CommandSpec { argv, service })
 }
 
-/// RFC-1123-style hostname check: total length, per-label length/charset,
-/// no leading/trailing '-' per label. Runs post-substitution (base file and
-/// merged overlay result alike), so a parameterized `${BRANCH_NAME}` value
-/// containing `/` or other illegal characters is caught here rather than
-/// silently producing an unroutable ingress rule.
-fn validate_hostname(hostname: &str) -> Result<(), String> {
-    if hostname.is_empty() || hostname.len() > 253 {
-        return Err(format!(
-            "invalid [ingress].hostname '{hostname}' (not a valid DNS hostname)"
-        ));
-    }
-    for label in hostname.split('.') {
-        let ok = !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if !ok {
-            return Err(format!(
-                "invalid [ingress].hostname '{hostname}' (not a valid DNS hostname)"
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn validate_expect(expect: &str) -> Result<(), String> {
     let ok = matches!(expect, "2xx" | "3xx")
         || (expect.len() == 3 && expect.chars().all(|c| c.is_ascii_digit()));
@@ -303,7 +347,8 @@ impl RpiToml {
             validate_expect(expect).map_err(|e| anyhow::anyhow!("rpi.toml [healthcheck]: {e}"))?;
         }
         if let Some(hostname) = &self.ingress.hostname {
-            validate_hostname(hostname).map_err(|e| anyhow::anyhow!(e))?;
+            pi_domain::hostname::normalize_hostnames(hostname.as_slice())
+                .map_err(|e| anyhow::anyhow!(e))?;
         }
         if let Some(expose) = &self.ingress.expose {
             if ExposeMode::parse(expose).is_none() {
@@ -367,7 +412,7 @@ impl RpiToml {
             compose_path: self.build.compose.clone(),
             service: self.ingress.service.clone(),
             container_port: self.ingress.port,
-            hostname: self.ingress.hostname.clone(),
+            hostnames: self.ingress.hostnames(),
             expose: self
                 .ingress
                 .expose
@@ -469,7 +514,7 @@ files = ["certs/server.pem"]
         assert_eq!(config.compose_path, "docker-compose.yml");
         assert_eq!(config.service, "web");
         assert_eq!(config.container_port, 3000);
-        assert_eq!(config.hostname.as_deref(), Some("rateme.isskelo.com"));
+        assert_eq!(config.hostnames, ["rateme.isskelo.com"]);
     }
 
     #[test]
@@ -627,6 +672,31 @@ files = ["certs/server.pem"]
         let lan = SAMPLE.replace("port = 3000", "port = 3000\nexpose = \"lan\"");
         let lan_cfg = RpiToml::parse(&lan).unwrap().to_project_config();
         assert_eq!(lan_cfg.expose, pi_domain::entities::ExposeMode::Lan);
+    }
+
+    #[test]
+    fn hostname_accepts_a_list_with_the_primary_first() {
+        let with = |value: &str| {
+            RpiToml::parse(&SAMPLE.replace("\"rateme.isskelo.com\"", value))
+                .map(|t| t.to_project_config())
+        };
+        let config = with(r#"["Rateme.isskelo.com", "app.isskelo.com"]"#).unwrap();
+        assert_eq!(config.hostnames, ["rateme.isskelo.com", "app.isskelo.com"]);
+        assert_eq!(config.primary_hostname(), Some("rateme.isskelo.com"));
+        assert!(with("[]").unwrap().hostnames.is_empty());
+
+        for (bad, needle) in [
+            (r#"["a.x.com", "A.x.com"]"#, "duplicate"),
+            (r#"["a.x.com", ""]"#, "not a valid DNS hostname"),
+            (
+                r#"["a.x.com", "board-*.x.com"]"#,
+                "wildcards are not supported",
+            ),
+            ("7", "a hostname or a list of hostnames"),
+        ] {
+            let err = with(bad).unwrap_err().to_string();
+            assert!(err.contains(needle), "{bad}: got: {err}");
+        }
     }
 
     #[test]

@@ -68,7 +68,14 @@ impl HybridHealthGate {
         match &config.healthcheck.path {
             Some(path) => {
                 let url = format!("http://127.0.0.1:{host_port}{path}");
-                match self.http.get(&url).send().await {
+                let mut request = self.http.get(&url);
+                // An application answering on several names picks its content
+                // by Host, so say which site is being checked. With one name
+                // the probe keeps its historical `Host: 127.0.0.1:<port>`.
+                if let [primary, _, ..] = config.hostnames.as_slice() {
+                    request = request.header(reqwest::header::HOST, primary);
+                }
+                match request.send().await {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
                         if status_matches(config.healthcheck.expect.as_deref(), status) {
@@ -143,7 +150,7 @@ mod tests {
             compose_path: "docker-compose.yml".into(),
             service: "web".into(),
             container_port: 3000,
-            hostname: None,
+            hostnames: Vec::new(),
             expose: ExposeMode::default(),
             healthcheck,
             timeouts: StageTimeoutOverrides::default(),
@@ -261,6 +268,43 @@ mod tests {
             .check(&config(hc), port, sink())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_probe_sends_the_primary_host_only_with_several_names() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (names, expected) in [
+            (vec!["board.x", "app.x"], Some("board.x")),
+            (vec!["board.x"], None),
+            (vec![], None),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = conn.read(&mut buf).await.unwrap();
+                conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                String::from_utf8_lossy(&buf[..n]).to_lowercase()
+            });
+            let mut runtime = MockContainerRuntime::new();
+            runtime.expect_ps().returning(|_| Ok(web(None)));
+            let mut cfg = config(HealthcheckConfig {
+                path: Some("/".into()),
+                expect: None,
+                timeout_secs: 5,
+            });
+            cfg.hostnames = names.iter().map(|n| n.to_string()).collect();
+            gate(runtime).check(&cfg, port, sink()).await.unwrap();
+            let request = server.await.unwrap();
+            let want = expected
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+            assert_eq!(request.matches("host:").count(), 1, "{request}");
+            assert!(request.contains(&format!("host: {want}\r\n")), "{request}");
+        }
     }
 
     #[tokio::test]

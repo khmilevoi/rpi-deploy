@@ -30,6 +30,7 @@ pub enum Feature {
     SecretModes,
     RuntimeVars,
     SecretGroups,
+    MultiHostname,
 }
 
 impl Feature {
@@ -42,6 +43,7 @@ impl Feature {
         Feature::SecretModes,
         Feature::RuntimeVars,
         Feature::SecretGroups,
+        Feature::MultiHostname,
     ];
 
     /// The string this feature advertises in the `/v1/version` handshake.
@@ -55,6 +57,7 @@ impl Feature {
             Feature::SecretModes => "secret-modes",
             Feature::RuntimeVars => "runtime-vars",
             Feature::SecretGroups => "secret-groups",
+            Feature::MultiHostname => "multi-hostname",
         }
     }
 
@@ -69,6 +72,7 @@ impl Feature {
             Feature::SecretModes => "secret file modes",
             Feature::RuntimeVars => "runtime variables",
             Feature::SecretGroups => "secret groups",
+            Feature::MultiHostname => "multiple hostnames",
         }
     }
 
@@ -82,6 +86,7 @@ impl Feature {
             Feature::SecretModes => Policy::Required,
             Feature::RuntimeVars => Policy::Degradable,
             Feature::SecretGroups => Policy::Required,
+            Feature::MultiHostname => Policy::Required,
         }
     }
 
@@ -97,6 +102,7 @@ impl Feature {
             Feature::SecretModes => "0.26.0",
             Feature::RuntimeVars => "0.27.0",
             Feature::SecretGroups => "0.27.0",
+            Feature::MultiHostname => "0.28.0",
         }
     }
 

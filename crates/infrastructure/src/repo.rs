@@ -6,11 +6,12 @@ use pi_domain::entities::{
     EnvironmentMeta, ExposeMode, HealthcheckConfig, Project, ProjectConfig, StageTimeoutOverrides,
 };
 use pi_domain::error::DomainError;
+use pi_domain::hostname::HostnameClaim;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::sqlite::{storage_err, Db};
 
-const SELECT: &str = "SELECT name, repo, branch, compose_path, service, container_port, hostname, host_port, created_at, expose, commands, command_timeout_secs, env_name, env_base, env_slug, env_ttl_secs, env_on_create, env_on_create_done, last_success_at, last_commit_sha, secret_groups FROM projects";
+const SELECT: &str = "SELECT name, repo, branch, compose_path, service, container_port, host_port, created_at, expose, commands, command_timeout_secs, env_name, env_base, env_slug, env_ttl_secs, env_on_create, env_on_create_done, last_success_at, last_commit_sha, secret_groups, hostnames FROM projects";
 
 pub struct SqliteProjectRepo {
     db: Db,
@@ -29,13 +30,13 @@ impl SqliteProjectRepo {
 }
 
 fn row_to_project(row: &rusqlite::Row<'_>) -> Result<Project, rusqlite::Error> {
-    let environment = match row.get::<_, Option<String>>(12)? {
+    let environment = match row.get::<_, Option<String>>(11)? {
         Some(env) => Some(EnvironmentMeta {
             env,
-            base: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
-            slug: row.get(14)?,
-            ttl_secs: row.get::<_, Option<i64>>(15)?.map(|v| v as u64),
-            on_create: row.get(16)?,
+            base: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+            slug: row.get(13)?,
+            ttl_secs: row.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+            on_create: row.get(15)?,
         }),
         None => None,
     };
@@ -47,21 +48,43 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> Result<Project, rusqlite::Error> {
             compose_path: row.get(3)?,
             service: row.get(4)?,
             container_port: row.get(5)?,
-            hostname: row.get(6)?,
-            expose: ExposeMode::parse(&row.get::<_, String>(9)?).unwrap_or_default(),
+            hostnames: serde_json::from_str(&row.get::<_, String>(20)?).unwrap_or_default(),
+            expose: ExposeMode::parse(&row.get::<_, String>(8)?).unwrap_or_default(),
             healthcheck: HealthcheckConfig::default(), // per-deploy input, not stored
             timeouts: StageTimeoutOverrides::default(), // per-deploy input, not stored
-            commands: serde_json::from_str(&row.get::<_, String>(10)?).unwrap_or_default(),
-            command_timeout_secs: row.get(11)?,
+            commands: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
+            command_timeout_secs: row.get(10)?,
             environment,
-            secret_groups: serde_json::from_str(&row.get::<_, String>(20)?).unwrap_or_default(),
+            secret_groups: serde_json::from_str(&row.get::<_, String>(19)?).unwrap_or_default(),
         },
-        host_port: row.get(7)?,
-        created_at: row.get(8)?,
-        on_create_done: row.get::<_, i64>(17)? != 0,
-        last_success_at: row.get(18)?,
-        last_commit_sha: row.get(19)?,
+        host_port: row.get(6)?,
+        created_at: row.get(7)?,
+        on_create_done: row.get::<_, i64>(16)? != 0,
+        last_success_at: row.get(17)?,
+        last_commit_sha: row.get(18)?,
     })
+}
+
+/// First of `hostnames` held by a key other than `name`.
+fn find_conflict(
+    conn: &Connection,
+    name: &str,
+    hostnames: &[String],
+) -> Result<Option<(String, String)>, DomainError> {
+    for hostname in hostnames {
+        let holder: Option<String> = conn
+            .query_row(
+                "SELECT project FROM hostname_claims WHERE hostname = ?1 AND project <> ?2",
+                params![hostname, name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        if let Some(holder) = holder {
+            return Ok(Some((hostname.clone(), holder)));
+        }
+    }
+    Ok(None)
 }
 
 fn allocate_port(conn: &Connection, min: u16, max: u16) -> Result<u16, DomainError> {
@@ -108,6 +131,22 @@ impl ProjectRepository for SqliteProjectRepo {
                     )
                     .optional()
                     .map_err(storage_err)?;
+                if let Some((hostname, holder)) =
+                    find_conflict(&tx, &config.name, &config.hostnames)?
+                {
+                    return Err(DomainError::Conflict(
+                        pi_domain::hostname::held_by(&hostname, &holder),
+                    ));
+                }
+                for hostname in &config.hostnames {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO hostname_claims (hostname, project) VALUES (?1, ?2)",
+                        params![hostname, &config.name],
+                    )
+                    .map_err(storage_err)?;
+                }
+                let hostnames =
+                    serde_json::to_string(&config.hostnames).unwrap_or_else(|_| "[]".into());
                 let (env_name, env_base, env_slug, env_ttl_secs, env_on_create): (
                     Option<&str>,
                     Option<&str>,
@@ -128,7 +167,7 @@ impl ProjectRepository for SqliteProjectRepo {
                     .unwrap_or_else(|_| "[]".into());
                 if exists.is_some() {
                     tx.execute(
-                        "UPDATE projects SET repo=?2, branch=?3, compose_path=?4, service=?5, container_port=?6, hostname=?7, expose=?8, commands=?9, command_timeout_secs=?10, env_name=?11, env_base=?12, env_slug=?13, env_ttl_secs=?14, env_on_create=?15, secret_groups=?16 WHERE name=?1",
+                        "UPDATE projects SET repo=?2, branch=?3, compose_path=?4, service=?5, container_port=?6, hostname=?7, expose=?8, commands=?9, command_timeout_secs=?10, env_name=?11, env_base=?12, env_slug=?13, env_ttl_secs=?14, env_on_create=?15, secret_groups=?16, hostnames=?17 WHERE name=?1",
                         params![
                             &config.name,
                             &config.repo,
@@ -136,7 +175,7 @@ impl ProjectRepository for SqliteProjectRepo {
                             &config.compose_path,
                             &config.service,
                             config.container_port,
-                            &config.hostname,
+                            config.primary_hostname(),
                             config.expose.as_str(),
                             serde_json::to_string(&config.commands)
                                 .unwrap_or_else(|_| "{}".into()),
@@ -147,14 +186,15 @@ impl ProjectRepository for SqliteProjectRepo {
                             env_ttl_secs,
                             env_on_create,
                             secret_groups,
+                            hostnames,
                         ],
                     )
                     .map_err(storage_err)?;
                 } else {
                     let port = allocate_port(&tx, min, max)?;
                     tx.execute(
-                        "INSERT INTO projects (name, repo, branch, compose_path, service, container_port, hostname, host_port, created_at, expose, commands, command_timeout_secs, env_name, env_base, env_slug, env_ttl_secs, env_on_create, secret_groups)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, unixepoch(), ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                        "INSERT INTO projects (name, repo, branch, compose_path, service, container_port, hostname, host_port, created_at, expose, commands, command_timeout_secs, env_name, env_base, env_slug, env_ttl_secs, env_on_create, secret_groups, hostnames)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, unixepoch(), ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                         params![
                             &config.name,
                             &config.repo,
@@ -162,7 +202,7 @@ impl ProjectRepository for SqliteProjectRepo {
                             &config.compose_path,
                             &config.service,
                             config.container_port,
-                            &config.hostname,
+                            config.primary_hostname(),
                             port,
                             config.expose.as_str(),
                             serde_json::to_string(&config.commands)
@@ -174,6 +214,7 @@ impl ProjectRepository for SqliteProjectRepo {
                             env_ttl_secs,
                             env_on_create,
                             secret_groups,
+                            hostnames,
                         ],
                     )
                     .map_err(storage_err)?;
@@ -226,9 +267,15 @@ impl ProjectRepository for SqliteProjectRepo {
         let name = name.to_string();
         self.db
             .call(move |conn| {
-                conn.execute("DELETE FROM projects WHERE name = ?1", params![name])
-                    .map(|_| ())
-                    .map_err(storage_err)
+                let tx = conn.transaction().map_err(storage_err)?;
+                tx.execute(
+                    "DELETE FROM hostname_claims WHERE project = ?1",
+                    params![name],
+                )
+                .map_err(storage_err)?;
+                tx.execute("DELETE FROM projects WHERE name = ?1", params![name])
+                    .map_err(storage_err)?;
+                tx.commit().map_err(storage_err)
             })
             .await
     }
@@ -304,6 +351,71 @@ impl ProjectRepository for SqliteProjectRepo {
             })
             .await
     }
+
+    async fn hostname_claims(&self, name: &str) -> Result<Vec<HostnameClaim>, DomainError> {
+        let name = name.to_string();
+        self.db
+            .call(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT hostname, routed FROM hostname_claims WHERE project = ?1 ORDER BY hostname",
+                    )
+                    .map_err(storage_err)?;
+                let claims = stmt
+                    .query_map(params![name], |r| {
+                        Ok(HostnameClaim {
+                            hostname: r.get(0)?,
+                            routed: r.get(1)?,
+                        })
+                    })
+                    .map_err(storage_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(storage_err)?;
+                Ok(claims)
+            })
+            .await
+    }
+
+    async fn hostname_conflict(
+        &self,
+        name: &str,
+        hostnames: &[String],
+    ) -> Result<Option<(String, String)>, DomainError> {
+        let (name, hostnames) = (name.to_string(), hostnames.to_vec());
+        self.db
+            .call(move |conn| find_conflict(conn, &name, &hostnames))
+            .await
+    }
+
+    async fn settle_hostnames(
+        &self,
+        name: &str,
+        routed: &[String],
+        released: &[String],
+    ) -> Result<(), DomainError> {
+        let (name, routed, released) = (name.to_string(), routed.to_vec(), released.to_vec());
+        self.db
+            .call(move |conn| {
+                let tx = conn.transaction().map_err(storage_err)?;
+                for (sql, hostnames) in [
+                    (
+                        "UPDATE hostname_claims SET routed = 1 WHERE hostname = ?1 AND project = ?2",
+                        &routed,
+                    ),
+                    (
+                        "DELETE FROM hostname_claims WHERE hostname = ?1 AND project = ?2",
+                        &released,
+                    ),
+                ] {
+                    for hostname in hostnames {
+                        tx.execute(sql, params![hostname, name])
+                            .map_err(storage_err)?;
+                    }
+                }
+                tx.commit().map_err(storage_err)
+            })
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -325,7 +437,7 @@ mod tests {
             compose_path: "docker-compose.yml".into(),
             service: "web".into(),
             container_port: 3000,
-            hostname: None,
+            hostnames: Vec::new(),
             expose: ExposeMode::default(),
             healthcheck: HealthcheckConfig::default(),
             timeouts: StageTimeoutOverrides::default(),
@@ -339,6 +451,82 @@ mod tests {
     fn repo(dir: &tempfile::TempDir, min: u16, max: u16) -> Arc<SqliteProjectRepo> {
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         SqliteProjectRepo::new(db, min, max)
+    }
+
+    fn hosts(name: &str, hostnames: &[&str]) -> ProjectConfig {
+        let mut c = cfg(name);
+        c.hostnames = hostnames.iter().map(|h| h.to_string()).collect();
+        c
+    }
+
+    fn claim(hostname: &str, routed: bool) -> HostnameClaim {
+        HostnameClaim {
+            hostname: hostname.into(),
+            routed,
+        }
+    }
+
+    #[tokio::test]
+    async fn hostnames_roundtrip_and_dropped_ones_stay_claimed_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(&dir, 8000, 8999);
+        let saved = repo.upsert(&hosts("a", &["z.x", "b.x"])).await.unwrap();
+        assert_eq!(saved.config.hostnames, ["z.x", "b.x"], "order is kept");
+        assert_eq!(saved.config.primary_hostname(), Some("z.x"));
+        repo.settle_hostnames("a", &["z.x".into(), "b.x".into()], &[])
+            .await
+            .unwrap();
+
+        repo.upsert(&hosts("a", &["z.x", "c.x"])).await.unwrap();
+        assert_eq!(
+            repo.hostname_claims("a").await.unwrap(),
+            [claim("b.x", true), claim("c.x", false), claim("z.x", true)]
+        );
+        repo.settle_hostnames("a", &["c.x".into()], &["b.x".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.hostname_claims("a").await.unwrap(),
+            [claim("c.x", true), claim("z.x", true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hostname_held_by_another_key_rejects_the_whole_upsert() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(&dir, 8000, 8999);
+        repo.upsert(&hosts("a", &["a.x", "shared.x"]))
+            .await
+            .unwrap();
+
+        let err = repo
+            .upsert(&hosts("b", &["b.x", "shared.x"]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DomainError::Conflict(m) if m.contains("shared.x") && m.contains("'a'")),
+            "got: {err}"
+        );
+        assert!(repo.get("b").await.unwrap().is_none(), "nothing written");
+        assert!(repo.hostname_claims("b").await.unwrap().is_empty());
+        assert_eq!(
+            repo.hostname_conflict("b", &["shared.x".into()])
+                .await
+                .unwrap(),
+            Some(("shared.x".into(), "a".into()))
+        );
+        assert_eq!(
+            repo.hostname_conflict("a", &["shared.x".into()])
+                .await
+                .unwrap(),
+            None,
+            "own names never conflict"
+        );
+
+        repo.remove("a").await.unwrap();
+        repo.upsert(&hosts("b", &["b.x", "shared.x"]))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -12,7 +12,11 @@ branch = "${BRANCH_NAME}"
 # and the runtime RPI_ENV_SLUG are the same string. The agent has no
 # [cloudflared], so the route stage is skipped with a warning and nothing is
 # actually published; `.invalid` keeps it that way by construction.
-hostname = "${env.slug}.runtime-vars.e2e.invalid"
+# A list, so the scenario also proves that RPI_HOSTNAME is its first entry.
+hostname = [
+  "${env.slug}.runtime-vars.e2e.invalid",
+  "${env.slug}-extra.runtime-vars.e2e.invalid",
+]
 
 # No [commands] here on purpose: an overlay's [commands] table replaces the
 # base one wholesale, which would take web-vars/worker-vars/env-name away from

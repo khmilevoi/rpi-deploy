@@ -88,7 +88,7 @@ pub struct OverlayBuild {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverlayIngress {
-    pub hostname: Option<String>,
+    pub hostname: Option<crate::cli::rpitoml::HostnameField>,
     pub service: Option<String>,
     pub port: Option<u16>,
     pub expose: Option<String>,
@@ -280,7 +280,7 @@ pub fn apply_overlay(base: &mut RpiToml, overlay: RpiTomlOverlay) {
     }
     if let Some(i) = overlay.ingress {
         if let Some(hostname) = i.hostname {
-            base.ingress.hostname = reset_or(hostname);
+            base.ingress.hostname = (!hostname.is_reset()).then_some(hostname);
         }
         if let Some(service) = i.service {
             base.ingress.service = service;
@@ -568,7 +568,7 @@ pub fn resolve_with(
 
     let environment = overlay.environment.take();
     let base_name = base.project.name.clone();
-    let base_hostname = base.ingress.hostname.clone();
+    let base_hostnames = base.ingress.hostnames();
     apply_overlay(&mut base, overlay);
     let key = derive_key(&base_name, env_name, slug.as_deref());
     base.project.name = key.clone();
@@ -579,13 +579,14 @@ pub fn resolve_with(
     // silently inherits the base project's hostname would hijack its route
     // the moment it deploys successfully (ingress upserts the same hostname
     // to the environment's host port). The overlay must override or clear
-    // (`hostname = ""`) a hostname the base sets.
-    if let (Some(base_h), Some(merged_h)) = (&base_hostname, &base.ingress.hostname) {
-        if base_h == merged_h {
-            anyhow::bail!(
-                "{file}: [ingress].hostname equals the base hostname '{base_h}' - an environment must override it or clear it (hostname = \"\")"
-            );
-        }
+    // (`hostname = ""`) the names the base sets, down to the last one: a
+    // single shared secondary name is as much a hijack as the primary.
+    let shared = pi_domain::hostname::overlap(&base.ingress.hostnames(), &base_hostnames);
+    if !shared.is_empty() {
+        anyhow::bail!(
+            "{file}: [ingress].hostname equals the base hostname '{}' - an environment must override it or clear it (hostname = \"\")",
+            shared.join("', '")
+        );
     }
 
     let ttl_secs = match environment.as_ref().and_then(|e| e.ttl.as_deref()) {
@@ -697,7 +698,7 @@ seed = "node seed.js"
             base.source.repo, "git@github.com:acme/myapp.git",
             "untouched"
         );
-        assert_eq!(base.ingress.hostname.as_deref(), Some("test.example.com"));
+        assert_eq!(base.ingress.hostnames(), ["test.example.com"]);
         assert_eq!(base.ingress.service, "web", "untouched");
         assert_eq!(base.secrets.env.as_deref(), Some(".env.test"));
     }
@@ -867,7 +868,7 @@ seed = "node seed.js"
         let c = r.rpitoml;
         assert_eq!(c.source.branch, "develop");
         assert_eq!(c.build.compose, "compose.test.yml");
-        assert_eq!(c.ingress.hostname.as_deref(), Some("test.example.com"));
+        assert_eq!(c.ingress.hostnames(), ["test.example.com"]);
         assert_eq!(c.ingress.service, "test");
         assert_eq!(c.secrets.env.as_deref(), Some(".env.test"));
         assert_eq!(c.secrets.files, vec!["certs/test.pem".to_string()]);
@@ -903,8 +904,8 @@ seed = "node seed.js"
         assert_eq!(r.rpitoml.project.name, "myapp--branch--feature-login");
         assert_eq!(r.rpitoml.source.branch, "feature/login");
         assert_eq!(
-            r.rpitoml.ingress.hostname.as_deref(),
-            Some("feature-login.preview.example.com")
+            r.rpitoml.ingress.hostnames(),
+            ["feature-login.preview.example.com"]
         );
         assert_eq!(r.env.unwrap().slug.as_deref(), Some("feature-login"));
     }
@@ -937,10 +938,7 @@ seed = "node seed.js"
             &[],
         )
         .unwrap();
-        assert_eq!(
-            r.rpitoml.ingress.hostname.as_deref(),
-            Some("test.example.com")
-        );
+        assert_eq!(r.rpitoml.ingress.hostnames(), ["test.example.com"]);
         assert_eq!(r.rpitoml.secrets.env.as_deref(), Some(".env.test"));
     }
 
@@ -1219,6 +1217,40 @@ seed = "node seed.js"
     }
 
     #[test]
+    fn hostname_lists_replace_wholesale_and_must_not_share_any_base_name() {
+        let base = BASE.replace(
+            "hostname = \"app.example.com\"",
+            "hostname = [\"app.example.com\", \"app-extra.example.com\"]",
+        );
+        let with = |value: &str| {
+            resolve_from(
+                &base,
+                Some(("test", &format!("[ingress]\nhostname = {value}\n"))),
+                &[],
+            )
+        };
+        let r = with(r#"["${env.name}.example.com", "${env.name}-extra.example.com"]"#).unwrap();
+        assert_eq!(
+            r.rpitoml.ingress.hostnames(),
+            ["test.example.com", "test-extra.example.com"]
+        );
+        // One name replaces the whole list; nothing leaks in from the base.
+        let r = with(r#""test.example.com""#).unwrap();
+        assert_eq!(r.rpitoml.ingress.hostnames(), ["test.example.com"]);
+        for cleared in ["\"\"", "[]"] {
+            assert_eq!(with(cleared).unwrap().rpitoml.ingress.hostname, None);
+        }
+
+        let err = with(r#"["test.example.com", "APP-extra.example.com"]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("equals the base hostname 'app-extra.example.com'"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
     fn overlay_overriding_hostname_is_ok() {
         let r = resolve_from(
             BASE,
@@ -1226,10 +1258,7 @@ seed = "node seed.js"
             &[],
         )
         .unwrap();
-        assert_eq!(
-            r.rpitoml.ingress.hostname.as_deref(),
-            Some("test.example.com")
-        );
+        assert_eq!(r.rpitoml.ingress.hostnames(), ["test.example.com"]);
     }
 
     #[test]

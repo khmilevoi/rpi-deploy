@@ -72,7 +72,7 @@ mod tests {
                 compose_path: "docker-compose.yml".into(),
                 service: "web".into(),
                 container_port: 3000,
-                hostname: None,
+                hostnames: Vec::new(),
                 expose: Default::default(),
                 healthcheck: Default::default(),
                 timeouts: Default::default(),

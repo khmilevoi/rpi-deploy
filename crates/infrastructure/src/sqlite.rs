@@ -61,6 +61,25 @@ fn migrations() -> Migrations<'static> {
         ),
         M::up("ALTER TABLE projects ADD COLUMN last_commit_sha TEXT;"),
         M::up("ALTER TABLE projects ADD COLUMN secret_groups TEXT NOT NULL DEFAULT '[]';"),
+        // Two rows may already share a hostname (nothing prevented it): the
+        // most recently deployed one keeps it, since its route is the live one.
+        M::up(
+            r#"
+        ALTER TABLE projects ADD COLUMN hostnames TEXT NOT NULL DEFAULT '[]';
+        UPDATE projects SET hostname = lower(hostname), hostnames = json_array(lower(hostname))
+            WHERE hostname IS NOT NULL AND hostname <> '';
+        CREATE TABLE hostname_claims (
+            hostname TEXT PRIMARY KEY,
+            project  TEXT NOT NULL,
+            routed   INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_hostname_claims_project ON hostname_claims(project);
+        INSERT OR IGNORE INTO hostname_claims (hostname, project, routed)
+            SELECT hostname, name, 1 FROM projects
+            WHERE hostname IS NOT NULL AND hostname <> ''
+            ORDER BY COALESCE(last_success_at, created_at) DESC, name;
+        "#,
+        ),
     ])
 }
 
@@ -111,6 +130,49 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostname_migration_seeds_claims_and_resolves_duplicates() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 7).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects
+             (name, repo, branch, compose_path, service, container_port, host_port, created_at, hostname, last_success_at)
+             VALUES ('old', 'r', 'main', 'c', 'web', 80, 8000, 1, 'Dup.example.com', 10),
+                    ('new', 'r', 'main', 'c', 'web', 80, 8001, 1, 'dup.example.com', 20),
+                    ('solo', 'r', 'main', 'c', 'web', 80, 8002, 1, 'solo.example.com', NULL),
+                    ('worker', 'r', 'main', 'c', 'web', 80, 8003, 1, NULL, 5);",
+        )
+        .unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+
+        let rows = |sql: &str| -> Vec<(String, String)> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            rows
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            rows("SELECT hostname, project FROM hostname_claims WHERE routed = 1 ORDER BY 1"),
+            vec![
+                pair("dup.example.com", "new"),
+                pair("solo.example.com", "solo")
+            ]
+        );
+        assert_eq!(
+            rows("SELECT name, hostnames FROM projects ORDER BY 1"),
+            vec![
+                pair("new", r#"["dup.example.com"]"#),
+                pair("old", r#"["dup.example.com"]"#),
+                pair("solo", r#"["solo.example.com"]"#),
+                pair("worker", "[]"),
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn opens_db_in_wal_mode_with_schema() {
