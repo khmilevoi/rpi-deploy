@@ -2,7 +2,8 @@
 //!
 //! Three disjoint namespaces, told apart by syntax alone:
 //!
-//! - `${NAME}` — a user variable supplied via `--vars`.
+//! - `${NAME}` — a user variable supplied via `--vars`, or a list declared in
+//!   `[vars]`, which multiplies the hostname it is used in.
 //! - `${ns.field}` — a resolver input: a fact about the machine running rpi
 //!   (`git.*`) or about the resolution itself (`env.*`).
 //! - `RPI_*` — runtime variables. They exist only inside containers and
@@ -93,6 +94,83 @@ pub fn parse_vars(pairs: &[String]) -> anyhow::Result<BTreeMap<String, String>> 
         }
     }
     Ok(vars)
+}
+
+/// Named lists from the `[vars]` table.
+pub type ListVars = BTreeMap<String, Vec<String>>;
+
+/// Removes `[vars]` from a parsed document and validates it. The table leaves
+/// the tree so that nothing substitutes into it: list entries are literal.
+pub fn take_lists(doc: &mut toml::Value, file: &str) -> anyhow::Result<ListVars> {
+    let Some(section) = doc.as_table_mut().and_then(|t| t.remove("vars")) else {
+        return Ok(ListVars::new());
+    };
+    let toml::Value::Table(section) = section else {
+        anyhow::bail!("{file}: [vars] must be a table of NAME = [\"...\"] lists");
+    };
+    let mut lists = ListVars::new();
+    for (name, value) in section {
+        if !is_user_name(&name) {
+            anyhow::bail!("{file} [vars]: variable name '{name}' must match ^[A-Z][A-Z0-9_]*$");
+        }
+        if name.starts_with("RPI_") {
+            anyhow::bail!(
+                "{file} [vars]: the RPI_ prefix is reserved for runtime variables ('{name}')"
+            );
+        }
+        let items: Vec<String> = value.try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "{file} [vars].{name}: must be a list of strings (pass a single value with --vars)"
+            )
+        })?;
+        if items.is_empty() {
+            anyhow::bail!("{file} [vars].{name}: the list is empty");
+        }
+        for (i, item) in items.iter().enumerate() {
+            if item.contains("${") {
+                anyhow::bail!("{file} [vars].{name}: ${{...}} is not allowed in a list entry");
+            }
+            if items[..i].contains(item) {
+                anyhow::bail!("{file} [vars].{name}: duplicate entry '{item}'");
+            }
+        }
+        lists.insert(name, items);
+    }
+    Ok(lists)
+}
+
+/// Like `substitute`, but returns one string per combination of the lists
+/// `value` references. The first list referenced varies slowest, so the first
+/// result is built from every list's first entry.
+pub fn expand(
+    field: &str,
+    value: &str,
+    vars: &VarSet,
+    lists: &ListVars,
+) -> anyhow::Result<Vec<String>> {
+    let mut sets = vec![vars.clone()];
+    for r in refs(field, value)? {
+        let VarRef::User(name) = r else { continue };
+        let Some(items) = lists.get(&name) else {
+            continue;
+        };
+        if sets[0].user.contains_key(&name) {
+            continue; // referenced twice: the same entry in both places
+        }
+        sets = sets
+            .iter()
+            .flat_map(|set| {
+                items.iter().map(|item| {
+                    let mut set = set.clone();
+                    set.user.insert(name.clone(), item.clone());
+                    set
+                })
+            })
+            .collect();
+    }
+    sets.iter()
+        .map(|set| substitute(field, value, set))
+        .collect()
 }
 
 /// Classifies one reference body, or explains why it is not a valid one.
@@ -357,5 +435,57 @@ mod tests {
             VarRef::Input("git".into(), "branch".into()).name(),
             "git.branch"
         );
+    }
+
+    fn doc(text: &str) -> toml::Value {
+        toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn take_lists_removes_the_table_and_keeps_entry_order() {
+        let mut d = doc("schema = 1\n[vars]\nAPP = [\"\", \"-b\", \"-a\"]\n");
+        let lists = take_lists(&mut d, "rpi.toml").unwrap();
+        assert_eq!(lists["APP"], ["", "-b", "-a"]);
+        assert!(d.get("vars").is_none());
+        assert!(take_lists(&mut d, "rpi.toml").unwrap().is_empty());
+    }
+
+    #[test]
+    fn take_lists_rejects_anything_but_named_literal_lists() {
+        for (vars, needle) in [
+            ("app = [\"a\"]", "must match"),
+            ("RPI_APP = [\"a\"]", "reserved"),
+            ("APP = \"a\"", "must be a list of strings"),
+            ("APP = [1]", "must be a list of strings"),
+            ("APP = []", "is empty"),
+            ("APP = [\"a\", \"a\"]", "duplicate entry 'a'"),
+            ("APP = [\"${env.name}\"]", "not allowed in a list entry"),
+        ] {
+            let mut d = doc(&format!("[vars]\n{vars}\n"));
+            let err = take_lists(&mut d, "rpi.dev.toml").unwrap_err().to_string();
+            assert!(err.contains(needle), "{vars}: {err}");
+            assert!(err.contains("rpi.dev.toml"), "{vars}: {err}");
+        }
+    }
+
+    #[test]
+    fn expand_covers_every_combination_first_entries_first() {
+        let lists = ListVars::from([
+            ("APP".into(), vec!["".into(), "-x".into()]),
+            ("ZONE".into(), vec!["com".into(), "org".into()]),
+        ]);
+        let set = VarSet {
+            user: BTreeMap::from([("HOST".into(), "board".into())]),
+            ..VarSet::default()
+        };
+        assert_eq!(
+            expand("f", "${HOST}${APP}.${ZONE}", &set, &lists).unwrap(),
+            ["board.com", "board.org", "board-x.com", "board-x.org"]
+        );
+        assert_eq!(
+            expand("f", "a${APP}.b${APP}", &set, &lists).unwrap(),
+            ["a.b", "a-x.b-x"]
+        );
+        assert_eq!(expand("f", "$${APP}", &set, &lists).unwrap(), ["${APP}"]);
     }
 }
