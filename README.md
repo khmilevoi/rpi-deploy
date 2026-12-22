@@ -378,6 +378,24 @@ backup = "sh -c 'tar -C $${HOME} -czf /b.tgz .'" # $${ is a literal ${, left for
 
 - `${NAME}` — a **user variable** from `--vars NAME=VALUE` (repeatable). Names match `^[A-Z][A-Z0-9_]*$`; nothing is special-cased. `--vars` works with or without `--env`, and a key nothing references is an error, so a typo can't pass silently.
 - `${ns.field}` — a **resolver input**: `${git.branch}`, `${git.sha}`, `${git.short_sha}`, and (with `--env`) `${env.name}`, `${env.slug}`. `${git.*}` is read lazily, only when referenced, so a config that uses none still works outside a repository; a detached `HEAD` is an error telling you to pass the branch via `--vars` rather than silently becoming `HEAD`.
+- `[vars]` — **lists** declared in the file itself, usable only in `ingress.hostname`, which becomes one name per entry:
+
+  ```toml
+  # rpi.toml
+  [vars]
+  WIDGET = ["", "-medications"]                   # "" first: the primary hostname has no suffix
+
+  [ingress]
+  hostname = "board${WIDGET}.example.com"         # board.example.com, board-medications.example.com
+  ```
+
+  ```toml
+  # rpi.dev.toml — inherits WIDGET; redeclaring it here would replace the list
+  [ingress]
+  hostname = "board-dev${WIDGET}.example.com"
+  ```
+
+  Several lists in one hostname produce every combination, and each result gets its own DNS record. Entries are literal strings, and `--vars` cannot override a list. Requires a CLI and an agent `>= 0.28.0`, like any hostname list. `rpi config show` prints the expanded names.
 - `RPI_*` — **runtime variables**, injected by the agent into every container and into `rpi command`'s exec: `RPI_PROJECT`, `RPI_PROJECT_BASE`, `RPI_ENV`, `RPI_ENV_SLUG`, `RPI_BRANCH_NAME`, `RPI_HOSTNAME`, `RPI_HOST_PORT`, `RPI_COMMIT_SHA`. They exist only at runtime — writing `${RPI_...}` in `rpi.toml` is an error — but `${RPI_*}` interpolates in your own `docker-compose.yml`. `rpi config show` prints them as a `[runtime]` preview. Needs an agent `>= 0.27.0`; an older one still deploys, it just injects nothing.
 
 `${...}` is not allowed in `[project].name` (the project key must stay static). `source.branch` is resolved first, `${env.slug}` derives from the result, then every other field is resolved; substituted values are validated afterwards, which is why a raw branch name in `ingress.hostname` fails the DNS check and `${env.slug}` exists.

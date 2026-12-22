@@ -110,6 +110,14 @@ sequenceDiagram
      by `--vars NAME=VALUE` (repeatable, everything after the first `=` is
      the value). The name is arbitrary — `BRANCH_NAME` has no special status
      any more — except that the `RPI_` prefix is refused.
+   - `${NAME}` may instead name a **list** declared in the `[vars]` table of
+     either file. It is accepted only in the ingress hostname, where the entry
+     is multiplied into one hostname per list item (every combination when it
+     references several lists), first items first, so the primary hostname is
+     predictable. An overlay inherits the base lists and replaces them by name,
+     but the base file's own hostnames are always expanded with the base
+     file's lists: otherwise redefining a list would hide a production name
+     from the check in step 4. The agent only ever sees the expanded names.
    - `${ns.field}` is a **resolver input**: a fact about the machine running
      rpi or about the resolution itself. The namespaces are exactly `git` and
      `env`, and the inputs are exactly `git.branch`, `git.sha`,
@@ -379,7 +387,8 @@ sequenceDiagram
   the `${RPI_ENV_SLUG}` → `${env.slug}` hint), the tokenizer that treats
   `$${` as a literal `${`, `refs` (every reference in a string, reported
   without needing any values — which is what lets the resolver decide
-  up front which lazy inputs to compute), and `substitute`.
+  up front which lazy inputs to compute), `substitute`, and the `[vars]` lists
+  (`take_lists` validates and removes the table, `expand` multiplies a string).
 - `crates/bin/src/cli/gitctx.rs` — the `${git.*}` inputs (`branch`, `sha`,
   `short_sha`), each shelling out to `git` in an explicit directory; the
   detached-`HEAD` error that names `--vars` as the workaround lives here.

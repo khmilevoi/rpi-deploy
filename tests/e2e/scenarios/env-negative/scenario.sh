@@ -85,6 +85,20 @@ EOF
 (cd "$hijack_dir" && expect_fail hostname-list-hijack.log rpi config show --env prod)
 assert_log hostname-list-hijack.log "equals the base hostname 'extra.example.invalid'"
 
+# Names produced by a [vars] list are protected too, also when the overlay
+# redefines the list they are built from.
+sed -i 's/^hostname = .*/hostname = "app${WIDGET}.example.invalid"/' "$hijack_dir/rpi.toml"
+printf '\n[vars]\nWIDGET = ["", "-extra"]\n' >>"$hijack_dir/rpi.toml"
+cat >"$hijack_dir/rpi.prod.toml" <<'EOF'
+[vars]
+WIDGET = ["-other"]
+
+[ingress]
+hostname = "app-extra.example.invalid"
+EOF
+(cd "$hijack_dir" && expect_fail hostname-vars-hijack.log rpi config show --env prod)
+assert_log hostname-vars-hijack.log "equals the base hostname 'app-extra.example.invalid'"
+
 # '--' in a base project name is reserved for derived environment keys.
 dd_dir=$(mktemp -d)
 sed 's/^name = .*/name = "bad--name"/' rpi.toml >"$dd_dir/rpi.toml"

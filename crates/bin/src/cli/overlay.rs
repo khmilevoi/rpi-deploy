@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::rpitoml::{CommandValue, RpiToml};
-use crate::cli::vars::{self, VarRef, VarSet};
+use crate::cli::vars::{self, ListVars, VarRef, VarSet};
 
 pub const RESERVED_ENV_NAMES: &[&str] = &["show", "ls", "destroy", "reset-data"];
 
@@ -161,6 +161,59 @@ impl RpiTomlOverlay {
 /// it cannot itself see the slug — that is the circular reference guarded
 /// below.
 const BRANCH_PATH: &str = "source.branch";
+
+/// The one field a `[vars]` list may be used in: it is the only one that can
+/// hold as many values as the list has entries.
+const HOSTNAME_PATH: &str = "ingress.hostname";
+
+fn is_hostname_path(path: &str) -> bool {
+    path.strip_prefix(HOSTNAME_PATH)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// Substitutes into `[ingress].hostname`, multiplying each entry by the lists
+/// it references. A plain string without a list stays a plain string.
+fn expand_hostnames(doc: &mut toml::Value, set: &VarSet, lists: &ListVars) -> anyhow::Result<()> {
+    let Some(field) = doc
+        .get_mut("ingress")
+        .and_then(|ingress| ingress.get_mut("hostname"))
+    else {
+        return Ok(());
+    };
+    let to_values = |names: Vec<String>| names.into_iter().map(toml::Value::String);
+    let expanded = match &*field {
+        toml::Value::String(s) => {
+            let uses_list = vars::refs(HOSTNAME_PATH, s)?
+                .iter()
+                .any(|r| matches!(r, VarRef::User(name) if lists.contains_key(name)));
+            let mut names = vars::expand(HOSTNAME_PATH, s, set, lists)?;
+            if uses_list {
+                toml::Value::Array(to_values(names).collect())
+            } else {
+                toml::Value::String(names.remove(0))
+            }
+        }
+        toml::Value::Array(items) => {
+            let mut out = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    toml::Value::String(s) => out.extend(to_values(vars::expand(
+                        &format!("{HOSTNAME_PATH}.{i}"),
+                        s,
+                        set,
+                        lists,
+                    )?)),
+                    // left for the typed parse to reject
+                    other => out.push(other.clone()),
+                }
+            }
+            toml::Value::Array(out)
+        }
+        _ => return Ok(()),
+    };
+    *field = expanded;
+    Ok(())
+}
 
 /// Walks every string leaf of a TOML document, handing each one its dotted
 /// path (`ingress.hostname`, `commands.seed`, `secrets.files.0`) so errors
@@ -447,6 +500,18 @@ pub fn resolve_with(
         }
     };
 
+    // The base file only ever sees its own lists, so its hostnames below are
+    // the ones the base project really deploys with; the overlay sees both,
+    // its own winning by name.
+    let base_lists = vars::take_lists(&mut base_v, "rpi.toml")?;
+    let mut overlay_lists = base_lists.clone();
+    if let Some(o) = &mut overlay_v {
+        overlay_lists.extend(vars::take_lists(o, &file)?);
+    }
+    if let Some(name) = user.keys().find(|k| overlay_lists.contains_key(*k)) {
+        anyhow::bail!("--vars: '{name}' is a list declared in [vars] and cannot be overridden");
+    }
+
     // One reference sweep over both documents feeds every decision below:
     // which git inputs to compute, whether the slug is wanted, and which
     // --vars keys went unused.
@@ -464,6 +529,16 @@ pub fn resolve_with(
             branch_is_computed = has_branch_ref(&refs);
         }
         all_refs.extend(refs);
+    }
+
+    if let Some((path, r)) = all_refs.iter().find(|(path, r)| {
+        matches!(r, VarRef::User(name) if overlay_lists.contains_key(name))
+            && !is_hostname_path(path)
+    }) {
+        anyhow::bail!(
+            "{path}: '{}' is a list declared in [vars] and can only be used in [ingress].hostname",
+            r.name()
+        );
     }
 
     // Group names are attachment identity, not free text: each one must name a
@@ -538,9 +613,12 @@ pub fn resolve_with(
     }
 
     // Phase 2: everything except the field already done.
-    substitute_where(&mut base_v, &set, |p| p != BRANCH_PATH)?;
+    let rest = |p: &str| p != BRANCH_PATH && !is_hostname_path(p);
+    substitute_where(&mut base_v, &set, rest)?;
+    expand_hostnames(&mut base_v, &set, &base_lists)?;
     if let Some(o) = &mut overlay_v {
-        substitute_where(o, &set, |p| p != BRANCH_PATH)?;
+        substitute_where(o, &set, rest)?;
+        expand_hostnames(o, &set, &overlay_lists)?;
     }
 
     let mut base = RpiToml::from_value(base_v)?;
@@ -1214,6 +1292,67 @@ seed = "node seed.js"
         .unwrap_err()
         .to_string();
         assert!(err.contains("hostname"), "got: {err}");
+    }
+
+    #[test]
+    fn a_vars_list_multiplies_the_hostname_and_is_inherited_by_overlays() {
+        let base = BASE.replace(
+            "hostname = \"app.example.com\"",
+            "hostname = \"app${WIDGET}.example.com\"",
+        ) + "\n[vars]\nWIDGET = [\"\", \"-meds\"]\n";
+        let hosts = |overlay: Option<&str>, vars: &[String]| {
+            resolve_with(&base, overlay.map(|t| ("test", t)), vars, &mut |_| {})
+                .map(|r| r.rpitoml.ingress.hostnames())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            hosts(None, &[]).unwrap(),
+            ["app.example.com", "app-meds.example.com"]
+        );
+        // inherited, and mixed with a resolver input and a literal entry
+        assert_eq!(
+            hosts(
+                Some("[ingress]\nhostname = [\"${env.name}${WIDGET}.example.com\", \"x.example.com\"]\n"),
+                &[]
+            )
+            .unwrap(),
+            ["test.example.com", "test-meds.example.com", "x.example.com"]
+        );
+        // replaced by name
+        assert_eq!(
+            hosts(
+                Some("[vars]\nWIDGET = [\"-one\"]\n\n[ingress]\nhostname = \"test${WIDGET}.example.com\"\n"),
+                &[]
+            )
+            .unwrap(),
+            ["test-one.example.com"]
+        );
+        // The base's real names stay protected when the overlay redefines the
+        // list they are built from.
+        let err = hosts(
+            Some("[vars]\nWIDGET = [\"-one\"]\n\n[ingress]\nhostname = \"app-meds.example.com\"\n"),
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("equals the base hostname 'app-meds.example.com'"),
+            "{err}"
+        );
+        let err = hosts(None, &["WIDGET=-x".to_string()]).unwrap_err();
+        assert!(err.contains("cannot be overridden"), "{err}");
+    }
+
+    #[test]
+    fn a_vars_list_is_refused_outside_the_hostname() {
+        let base = BASE.replace(".env\"", ".env${WIDGET}\"") + "\n[vars]\nWIDGET = [\"a\"]\n";
+        let err = resolve_with(&base, None, &[], &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("secrets.env"), "{err}");
+        assert!(
+            err.contains("can only be used in [ingress].hostname"),
+            "{err}"
+        );
     }
 
     #[test]

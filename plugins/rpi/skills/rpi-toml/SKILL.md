@@ -120,7 +120,7 @@ so nothing has to be looked up to know where a value comes from.
 
 | Syntax | What it is | Where it comes from |
 | --- | --- | --- |
-| `${NAME}` | user variable | `--vars NAME=VALUE` on the command line |
+| `${NAME}` | user variable | `--vars NAME=VALUE` on the command line, or a list in `[vars]` (hostnames only) |
 | `${ns.field}` | resolver input | computed by the CLI while resolving |
 | `RPI_*` | runtime variable | injected by the agent into containers — **never valid in a TOML file** |
 
@@ -152,6 +152,33 @@ duplicate key is an error. Names starting with `RPI_` are refused. A `--vars`
 key that no field references is an error naming that key — a typo cannot pass
 silently. A reference with no matching value is likewise an error, listing
 what *is* available.
+
+**Lists (`[vars]`).** A list turns one hostname template into several names, so
+adding an app is a one-line change shared by every environment:
+
+```toml
+# rpi.toml
+[vars]
+WIDGET = ["", "-medications"]
+
+[ingress]
+hostname = "board${WIDGET}.example.com"       # board.example.com, board-medications.example.com
+```
+
+- Usable only in `[ingress].hostname` (a string or an entry of its list);
+  anywhere else it is an error.
+- The first name produced is the primary one, so the entry for the primary
+  host, often `""`, comes first.
+- Several lists in one template give every combination, the first-referenced
+  list varying slowest. Each combination becomes a real route and DNS record.
+- An overlay inherits the base lists and replaces one by redeclaring it. It
+  still has to set its own `hostname`: the base file's names are always expanded
+  with the base file's lists, and sharing any of them is rejected.
+- Same name rules as user variables. Entries are non-duplicate literal strings
+  (no `${...}`), the list is not empty, and `--vars` cannot override it.
+- Requires a CLI `>= 0.28.0` (an older one fails with "unknown variable"). The
+  agent receives the expanded names, so it needs only `multi-hostname`.
+  `rpi config show` prints them.
 
 **Resolver inputs (`${ns.field}`).** Exactly five, in exactly two namespaces:
 
